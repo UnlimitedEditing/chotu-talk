@@ -108,6 +108,14 @@ button{font:inherit;cursor:pointer}
     <option value="strict">Strict (0.5 s; use on speaker without headphones)</option>
     <option value="off">Off (tap the button to interrupt)</option>
   </select>
+  <label for="pause">Wait this long after I stop talking before answering</label>
+  <select id="pause">
+    <option value="0.7">0.7 s (snappy, may cut you off)</option>
+    <option value="1">1 s</option>
+    <option value="1.5">1.5 s (default)</option>
+    <option value="2">2 s</option>
+    <option value="3">3 s (for slow, thoughtful speech)</option>
+  </select>
   <label><input type="checkbox" id="ptt" style="width:auto;margin-right:8px">Hold the button to talk (for noisy places; skips voice detection)</label>
   <p class="help">On-device ears download about 45 MB the first time you start a conversation. Headphones give the cleanest talk-over.</p>
 
@@ -138,7 +146,7 @@ const KEY = 'chotu-talk.v1';
 const cfg = Object.assign({brain:'echo', persona:'', relay:'', token:'', hint:true,
   oaiUrl:'', oaiKey:'', oaiModel:'',
   system:'You are a friendly voice companion. Reply in one to three short spoken sentences. Plain words only: no emoji, no markdown.',
-  voice:'af_heart', model:'int8_all', ctx:true, ptt:false, ears:'local', barge:'normal'}, JSON.parse(localStorage.getItem(KEY) || '{}'));
+  voice:'af_heart', model:'int8_all', ctx:true, ptt:false, ears:'local', barge:'normal', pause:'1.5'}, JSON.parse(localStorage.getItem(KEY) || '{}'));
 if (cfg.brain === 'graydient' && !cfg.persona) cfg.brain = 'echo';   // older saved default that cannot work yet
 // A relay link can carry its own config in the #hash (kept out of server logs); store it, then scrub the URL.
 {
@@ -150,7 +158,7 @@ if (cfg.brain === 'graydient' && !cfg.persona) cfg.brain = 'echo';   // older sa
 const save = () => localStorage.setItem(KEY, JSON.stringify(cfg));
 save();
 
-const fields = ['brain','persona','relay','token','oaiUrl','oaiKey','oaiModel','system','voice','model','ears','barge'];
+const fields = ['brain','persona','relay','token','oaiUrl','oaiKey','oaiModel','system','voice','model','ears','barge','pause'];
 $('#voice').innerHTML = VOICES.map(v => `<option>${v}</option>`).join('');
 for (const f of fields) { const el = $('#' + f); el.value = cfg[f]; el.addEventListener('change', () => { cfg[f] = el.value.trim ? el.value.trim() : el.value; if (f === 'system') cfg[f] = el.value; save(); if (f === 'brain') showGroups(); if (f === 'model') loadTTS(); }); }
 for (const [id, k] of [['hint','hint'],['ctx','ctx'],['ptt','ptt']]) { $('#' + id).checked = cfg[k]; $('#' + id).addEventListener('change', e => { cfg[k] = e.target.checked; save(); }); }
@@ -357,7 +365,7 @@ class Ears {
     }
     this.seg.push(fr);
     if (p >= 0.5) { this.sil = 0; this.speechFrames++; } else if (p < 0.35) this.sil++;     // 0.35–0.5 is a quiet word ending: neither speech nor silence
-    if (this.sil >= END_SIL || this.seg.length >= MAX_SEG) {
+    if (this.sil >= Math.round((Number(cfg.pause) || 1.5) * 16000 / FRAME) || this.seg.length >= MAX_SEG) {
       const frames = this.seg, speech = this.speechFrames; this.seg = null; this.run = 0; this.resetVad();
       if (speech < MIN_SPEECH) return;                      // a click or cough, not an utterance
       const keep = frames.slice(0, Math.max(PRE, frames.length - Math.max(0, this.sil - 12)));   // keep ~0.4 s of tail so soft word endings survive
