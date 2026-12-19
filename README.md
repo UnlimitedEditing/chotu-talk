@@ -12,6 +12,10 @@ A phone-friendly page for talking to an AI persona out loud, using [Chotu-TTS v0
 
 The brain's reply is voiced as it arrives.
 
+## Noisy places: hold to talk
+
+Voice detection can mistake engine noise, crowds or music for speech. In settings tick *Hold the button to talk*: the mic then records only while you hold the button, and noise in between is ignored (tested with loud noise and accidental taps). Hold the button while Chotu is speaking to interrupt it.
+
 ## Barge-in (talking over it)
 
 With the on-device ears the mic stays open while Chotu speaks. If the voice detector hears about 0.3 s of speech (0.5 s on *Strict*), Chotu goes silent, any pending reply is cancelled (the LLM request is aborted), and what you said is transcribed and answered as the next turn. Tapping the big button still interrupts, and *Off* in settings turns talk-over off.
@@ -51,6 +55,7 @@ To use the hosted page instead of the tunnel's own copy, open it with `#relay=<t
 ## Files
 
 - `index.html` — the whole app (no build step).
+- `capture-worklet.js` — mic capture. If a browser refuses it, the page falls back to an in-memory copy, then to the older ScriptProcessor, which every Android Chrome supports (a phone hit exactly this failure).
 - `relay.mjs` — Node 18+, no dependencies. `RELAY_TOKEN`, `PORT`, `RELAY_PERSONAS=a,b` (allow-list) are optional env vars. Key comes from `GRAYDIENT_API_KEY` or `~/.graydient/config.json`.
 - `start-phone.ps1` — relay + tunnel + link, in one command.
 

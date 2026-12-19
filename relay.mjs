@@ -60,6 +60,8 @@ http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return send(res, 204, '');
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html'))
     return send(res, 200, fs.readFileSync(path.join(here, 'index.html'), 'utf8'), 'text/html');
+  if (req.method === 'GET' && url.pathname === '/capture-worklet.js')
+    return send(res, 200, fs.readFileSync(path.join(here, 'capture-worklet.js'), 'utf8'), 'text/javascript');
   if (url.pathname === '/api/ping') return okToken(req.headers['x-token']) ? send(res, 200, { ok: true }) : send(res, 401, { error: 'bad token' });
   if (req.method === 'POST' && url.pathname === '/api/chat') {
     if (!okToken(req.headers['x-token'])) return send(res, 401, { error: 'bad or missing relay token' });

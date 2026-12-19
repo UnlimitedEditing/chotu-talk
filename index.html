@@ -29,7 +29,7 @@ input,select,textarea{background:var(--panel);color:var(--text);border:1px solid
 textarea{resize:vertical;min-height:70px}
 button{font:inherit;cursor:pointer}
 #send{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:0 16px}
-#talk{background:var(--accent);color:#04201c;border:none;border-radius:16px;padding:18px;font-size:18px;font-weight:700;transition:transform .08s}
+#talk{user-select:none;-webkit-user-select:none;touch-action:manipulation;-webkit-touch-callout:none;background:var(--accent);color:#04201c;border:none;border-radius:16px;padding:18px;font-size:18px;font-weight:700;transition:transform .08s}
 #talk:active{transform:scale(.98)}
 #talk[data-s=listening]{background:#fb7185;color:#2a0710;animation:pulse 1.4s infinite}
 #talk[data-s=thinking]{background:var(--warn);color:#2a1a02}
@@ -108,6 +108,7 @@ button{font:inherit;cursor:pointer}
     <option value="strict">Strict (0.5 s; use on speaker without headphones)</option>
     <option value="off">Off (tap the button to interrupt)</option>
   </select>
+  <label><input type="checkbox" id="ptt" style="width:auto;margin-right:8px">Hold the button to talk (for noisy places; skips voice detection)</label>
   <p class="help">On-device ears download about 45 MB the first time you start a conversation. Headphones give the cleanest talk-over.</p>
 
   <label for="voice">Voice</label>
@@ -134,10 +135,11 @@ const HINT = '\n\n(Voice chat: reply in one to three short spoken sentences. Pla
 const KEY = 'chotu-talk.v1';
 
 // ---------- settings ----------
-const cfg = Object.assign({brain:'graydient', persona:'', relay:'', token:'', hint:true,
+const cfg = Object.assign({brain:'echo', persona:'', relay:'', token:'', hint:true,
   oaiUrl:'', oaiKey:'', oaiModel:'',
   system:'You are a friendly voice companion. Reply in one to three short spoken sentences. Plain words only: no emoji, no markdown.',
-  voice:'af_heart', model:'int8_all', ctx:true, ears:'local', barge:'normal'}, JSON.parse(localStorage.getItem(KEY) || '{}'));
+  voice:'af_heart', model:'int8_all', ctx:true, ptt:false, ears:'local', barge:'normal'}, JSON.parse(localStorage.getItem(KEY) || '{}'));
+if (cfg.brain === 'graydient' && !cfg.persona) cfg.brain = 'echo';   // older saved default that cannot work yet
 // A relay link can carry its own config in the #hash (kept out of server logs); store it, then scrub the URL.
 {
   const h = new URLSearchParams(location.hash.slice(1));
@@ -151,7 +153,7 @@ save();
 const fields = ['brain','persona','relay','token','oaiUrl','oaiKey','oaiModel','system','voice','model','ears','barge'];
 $('#voice').innerHTML = VOICES.map(v => `<option>${v}</option>`).join('');
 for (const f of fields) { const el = $('#' + f); el.value = cfg[f]; el.addEventListener('change', () => { cfg[f] = el.value.trim ? el.value.trim() : el.value; if (f === 'system') cfg[f] = el.value; save(); if (f === 'brain') showGroups(); if (f === 'model') loadTTS(); }); }
-for (const [id, k] of [['hint','hint'],['ctx','ctx']]) { $('#' + id).checked = cfg[k]; $('#' + id).addEventListener('change', e => { cfg[k] = e.target.checked; save(); }); }
+for (const [id, k] of [['hint','hint'],['ctx','ctx'],['ptt','ptt']]) { $('#' + id).checked = cfg[k]; $('#' + id).addEventListener('change', e => { cfg[k] = e.target.checked; save(); }); }
 function showGroups() { document.querySelectorAll('#settings .grp').forEach(g => g.classList.toggle('on', g.dataset.g === cfg.brain)); }
 showGroups();
 $('#gear').onclick = () => $('#settings').classList.add('open');
@@ -163,7 +165,7 @@ function bubble(cls, text) { const d = document.createElement('div'); d.classNam
 function status(text, cls = '') { const s = $('#status'); s.textContent = text; s.className = 'chip ' + cls; }
 let state = 'idle';
 const LABEL = {idle:'Tap to talk', listening:'Listening… (tap to stop)', thinking:'Thinking… (tap to skip)', speaking:'Speaking… (tap to interrupt)'};
-const labelFor = s => (s === 'speaking' && cfg.ears === 'local' && cfg.barge !== 'off') ? 'Speaking… (just talk to interrupt)' : LABEL[s];
+const labelFor = s => (cfg.ptt && cfg.ears === 'local' && convo && s === 'listening') ? 'Hold to talk' : (cfg.ptt && cfg.ears === 'local' && convo && s === 'speaking') ? 'Speaking… (hold to interrupt)' : (s === 'speaking' && cfg.ears === 'local' && cfg.barge !== 'off') ? 'Speaking… (just talk to interrupt)' : LABEL[s];
 function setState(s) { state = s; const t = $('#talk'); t.dataset.s = s; t.textContent = labelFor(s); if (typeof ears !== 'undefined') ears.botActive = (s === 'thinking' || s === 'speaking'); $('#end').style.display = convo ? 'block' : 'none'; if (s !== 'listening') $('#caption').textContent = ''; }
 const note = (t, err) => bubble('note' + (err ? ' err' : ''), t);
 
@@ -299,17 +301,25 @@ class Ears {
   }
   async start() {
     await this.ready;
-    const code = "class P extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice());return true}}registerProcessor('chotu-cap',P)";
-    const url = URL.createObjectURL(new Blob([code], {type: 'text/javascript'}));
-    await this.ctx.audioWorklet.addModule(url); URL.revokeObjectURL(url);
     this.src = this.ctx.createMediaStreamSource(this.stream);
-    this.node = new AudioWorkletNode(this.ctx, 'chotu-cap');
+    const code = "class P extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice());return true}}registerProcessor('chotu-cap',P)";
+    let worklet = false;
+    // Some Android browsers refuse blob: worklets, so try a real same-origin file first, then the blob.
+    for (const make of [() => new URL('capture-worklet.js', location.href).href, () => URL.createObjectURL(new Blob([code], {type: 'text/javascript'}))]) {
+      try { await this.ctx.audioWorklet.addModule(make()); worklet = true; break; } catch (e) { console.warn('audio worklet load failed:', e.message); }
+    }
+    if (worklet) {
+      this.node = new AudioWorkletNode(this.ctx, 'chotu-cap');
+      this.node.port.onmessage = e => { if (this.running) this.feedAudio(e.data); };
+    } else {                                           // last resort: the old main-thread node, supported everywhere
+      this.node = this.ctx.createScriptProcessor(2048, 1, 1);
+      this.node.onaudioprocess = e => { if (this.running) this.feedAudio(new Float32Array(e.inputBuffer.getChannelData(0))); };
+    }
     this.mute = this.ctx.createGain(); this.mute.gain.value = 0;
     this.src.connect(this.node); this.node.connect(this.mute); this.mute.connect(this.ctx.destination);
     this.ratio = this.ctx.sampleRate / 16000; this.inBuf = new Float32Array(0); this.pos = 0; this.frameBuf = [];
     this.resetVad(); this.ring = []; this.seg = null; this.run = 0; this.sil = 0; this.speechFrames = 0; this.chain = Promise.resolve();
     this.running = true;
-    this.node.port.onmessage = e => { if (this.running) this.feedAudio(e.data); };
   }
   stop() {
     this.running = false;
@@ -329,6 +339,7 @@ class Ears {
   }
   async frame(fr) {
     if (!this.running) return;
+    if (cfg.ptt) { if (this.pttBuf) this.pttBuf.push(fr); return; }       // hold-to-talk: no voice detection
     const p = await this.prob(fr);
     const bot = this.botActive, off = bot && cfg.barge === 'off';
     const th = bot ? 0.6 : 0.5, need = bot ? (cfg.barge === 'strict' ? 16 : 10) : 3;
@@ -350,6 +361,12 @@ class Ears {
       const out = new Float32Array(keep.length * FRAME); keep.forEach((f, i) => out.set(f, i * FRAME));
       this.onUtterance(out);
     }
+  }
+  pttStart() { this.pttBuf = []; }
+  async pttEnd() {
+    await this.chain; const b = this.pttBuf; this.pttBuf = null;
+    if (!b || b.length < 10) return null;                                  // under ~0.3 s: an accidental touch
+    const out = new Float32Array(b.length * FRAME); b.forEach((f, i) => out.set(f, i * FRAME)); return out;
   }
   transcribe(audio) {
     const job = this.asrQ.then(async () => ((await this.asr(audio)).text || '').trim());
@@ -441,10 +458,14 @@ function graydientPrompt(text) {
 async function askGraydient(text) {
   if (!cfg.persona) throw new Error('Set the persona slug in Settings.');
   const base = (cfg.relay || '').replace(/\/+$/, '');
-  const r = await fetch(base + '/api/chat', {method: 'POST', signal: abort.signal,
-    headers: {'content-type': 'application/json', 'x-token': cfg.token},
-    body: JSON.stringify({persona: cfg.persona, prompt: graydientPrompt(text), session_id: sessionId})});
+  let r;
+  try {
+    r = await fetch(base + '/api/chat', {method: 'POST', signal: abort.signal,
+      headers: {'content-type': 'application/json', 'x-token': cfg.token},
+      body: JSON.stringify({persona: cfg.persona, prompt: graydientPrompt(text), session_id: sessionId})});
+  } catch (e) { if (e.name === 'AbortError') throw e; throw new Error('Could not reach the relay' + (base ? ' at ' + base : '') + '. Is start-phone.ps1 still running on your PC?'); }
   const j = await r.json().catch(() => ({}));
+  if (!cfg.relay && (r.status === 404 || r.status === 405)) throw new Error('This page has no relay behind it. Run start-phone.ps1 on your PC and open the link it prints, or choose Echo or OpenAI-compatible in Settings.');
   if (!r.ok) throw new Error(j.error || ('relay answered ' + r.status));
   if (!j.text) throw new Error('the persona sent back an empty reply (see the persona\'s NSFW/model settings)');
   return j.text;
@@ -549,9 +570,27 @@ function endConvo() {
   try { wakeLock?.release(); } catch {} wakeLock = null;
   setState('idle');
 }
+const pttOn = () => cfg.ptt && cfg.ears === 'local';
+let holding = false;
+$('#talk').addEventListener('pointerdown', e => {
+  if (!pttOn() || !convo || !ears.running) return;
+  e.preventDefault(); player.init();
+  if (state === 'thinking' || state === 'speaking') interrupt();
+  holding = true; ears.pttStart(); setState('listening'); $('#talk').textContent = 'Recording… release to send';
+  try { $('#talk').setPointerCapture(e.pointerId); } catch {}
+});
+const releaseTalk = async () => {
+  if (!holding) return; holding = false;
+  const audio = await ears.pttEnd();
+  if (!audio) { setState('listening'); return; }
+  ears.onUtterance(audio);
+};
+$('#talk').addEventListener('pointerup', releaseTalk); $('#talk').addEventListener('pointercancel', releaseTalk);
+$('#talk').addEventListener('contextmenu', e => e.preventDefault());
 $('#talk').onclick = () => {
   player.init();
   if (!convo) return startConvo();
+  if (pttOn()) return;                       // hold-to-talk uses press/release, not click
   if (state === 'listening') return endConvo();
   // thinking or speaking → barge in
   interrupt(); resumeListening();
