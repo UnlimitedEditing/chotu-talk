@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<title>Chotu Talk</title>
+<style>
+:root{--bg:#0b0d10;--panel:#14181d;--line:#232a32;--text:#e9e6df;--mute:#8d98a3;--accent:#2dd4bf;--warn:#f59e0b;--bad:#f87171}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+#app{display:flex;flex-direction:column;height:100dvh;max-width:640px;margin:0 auto;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)}
+header h1{font-size:18px;margin:0;font-weight:600;letter-spacing:.2px}
+.chip{font-size:12px;padding:3px 9px;border-radius:99px;background:var(--panel);border:1px solid var(--line);color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:55%}
+.chip.ok{color:var(--accent);border-color:#1d4f49}.chip.err{color:var(--bad);border-color:#5b2323}
+header .sp{flex:1}
+.icon{background:none;border:1px solid var(--line);color:var(--text);border-radius:10px;padding:6px 10px;font-size:15px}
+#log{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:10px}
+.b{max-width:86%;padding:9px 13px;border-radius:16px;white-space:pre-wrap;word-break:break-word}
+.b.me{align-self:flex-end;background:#12332f;border:1px solid #1d4f49;border-bottom-right-radius:4px}
+.b.bot{align-self:flex-start;background:var(--panel);border:1px solid var(--line);border-bottom-left-radius:4px}
+.b.note{align-self:center;color:var(--mute);font-size:13px;text-align:center;background:none;border:none}
+.b.err{color:var(--bad)}
+#caption{min-height:22px;padding:0 16px 4px;color:var(--mute);font-style:italic;font-size:14px}
+footer{padding:10px 16px 14px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:10px}
+.row{display:flex;gap:8px}
+input,select,textarea{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;width:100%}
+textarea{resize:vertical;min-height:70px}
+button{font:inherit;cursor:pointer}
+#send{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:0 16px}
+#talk{background:var(--accent);color:#04201c;border:none;border-radius:16px;padding:18px;font-size:18px;font-weight:700;transition:transform .08s}
+#talk:active{transform:scale(.98)}
+#talk[data-s=listening]{background:#fb7185;color:#2a0710;animation:pulse 1.4s infinite}
+#talk[data-s=thinking]{background:var(--warn);color:#2a1a02}
+#talk[data-s=speaking]{background:#60a5fa;color:#06182e}
+#talk:disabled{opacity:.45}
+@keyframes pulse{0%{box-shadow:0 0 0 0 #fb718566}70%{box-shadow:0 0 0 16px #fb718500}100%{box-shadow:0 0 0 0 #fb718500}}
+#end{background:none;border:1px solid var(--line);color:var(--mute);border-radius:10px;padding:8px;display:none}
+#metrics{font-size:12px;color:var(--mute);text-align:center;min-height:16px}
+#settings{display:none;position:absolute;inset:0;background:var(--bg);z-index:5;overflow-y:auto;padding:calc(env(safe-area-inset-top) + 14px) 16px 28px;max-width:640px;margin:0 auto}
+#settings.open{display:block}
+#settings h2{font-size:18px;margin:0 0 4px}
+#settings label{display:block;font-size:13px;color:var(--mute);margin:14px 0 5px}
+#settings .grp{display:none}#settings .grp.on{display:block}
+#settings p.help{font-size:12.5px;color:var(--mute);margin:6px 0 0}
+#settings .row{margin-top:14px}
+.link{color:var(--accent)}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>Chotu Talk</h1><span id="status" class="chip">loading…</span><span class="sp"></span>
+    <button class="icon" id="gear" aria-label="Settings">⚙︎</button>
+  </header>
+  <main id="log"></main>
+  <div id="caption"></div>
+  <footer>
+    <div class="row"><input id="typed" placeholder="…or type a message" enterkeyhint="send" autocomplete="off"><button id="send">Send</button></div>
+    <button id="talk" data-s="idle" disabled>Tap to talk</button>
+    <button id="end">End conversation</button>
+    <div id="metrics"></div>
+  </footer>
+</div>
+
+<section id="settings" aria-label="Settings">
+  <div class="row" style="margin-top:0;align-items:center"><h2 style="flex:1">Settings</h2><button class="icon" id="close">Done</button></div>
+
+  <label for="brain">Who answers</label>
+  <select id="brain">
+    <option value="graydient">Graydient persona (via your relay)</option>
+    <option value="openai">OpenAI-compatible endpoint (streams)</option>
+    <option value="echo">Echo — repeat what I said (tests mic + voice only)</option>
+  </select>
+
+  <div class="grp" data-g="graydient">
+    <label for="persona">Persona slug</label>
+    <input id="persona" placeholder="the bot's name on Graydient" autocapitalize="off" autocorrect="off">
+    <label for="relay">Relay URL <span style="color:var(--mute)">(blank = this site)</span></label>
+    <input id="relay" placeholder="https://something.trycloudflare.com" autocapitalize="off" autocorrect="off">
+    <label for="token">Relay token</label>
+    <input id="token" placeholder="printed by relay.mjs" autocapitalize="off" autocorrect="off">
+    <label><input type="checkbox" id="hint" style="width:auto;margin-right:8px">Append a "keep it short and spoken" hint to each message</label>
+    <label><input type="checkbox" id="ctx" style="width:auto;margin-right:8px">Send the last few turns with each message (the chat API doesn't remember between calls)</label>
+    <p class="help">Graydient's chat API can't be called straight from a web page (no CORS), and a page must never hold your API key. The relay (relay.mjs on your PC) keeps the key and forwards each message.</p>
+  </div>
+
+  <div class="grp" data-g="openai">
+    <label for="oaiUrl">Base URL</label>
+    <input id="oaiUrl" placeholder="https://…/v1" autocapitalize="off" autocorrect="off">
+    <label for="oaiKey">API key <span style="color:var(--mute)">(stored on this device only)</span></label>
+    <input id="oaiKey" type="password" autocomplete="off">
+    <label for="oaiModel">Model</label>
+    <input id="oaiModel" autocapitalize="off" autocorrect="off">
+    <label for="system">System prompt</label>
+    <textarea id="system"></textarea>
+  </div>
+
+  <label for="voice">Voice</label>
+  <select id="voice"></select>
+  <label for="model">Model build</label>
+  <select id="model">
+    <option value="int8_all">int8 all — 0.97 MB (default)</option>
+    <option value="int8_mm">int8 matmul — 1.3 MB (fastest)</option>
+    <option value="fp32">fp32 — 3.2 MB (reference)</option>
+  </select>
+  <div class="row"><button id="test" class="icon" style="flex:1">▶ Test voice</button><button id="reset" class="icon">Clear chat</button></div>
+  <p class="help" style="margin-top:18px">Voice by <a class="link" href="https://huggingface.co/KingNish/Chotu-TTS-v0.3" target="_blank" rel="noopener">Chotu-TTS v0.3</a> (Apache-2.0), run in your browser with onnxruntime-web + eSpeak-NG WASM. Chotu only speaks: listening uses your browser's built-in speech recognition (on Chrome/Android that sends audio to Google; on Safari, to Apple).</p>
+</section>
+
+<script type="module">
+import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.min.mjs';
+
+const $ = s => document.querySelector(s);
+const HF = 'https://huggingface.co/KingNish/Chotu-TTS-v0.3/resolve/main/';
+const MODELS = {int8_all:'chotu_tts_v0_3_int8_all.onnx', int8_mm:'chotu_tts_v0_3_int8_mm.onnx', fp32:'chotu_tts_v0_3_fp32.onnx'};
+const VOICES = ['af_heart','af_bella','af_nicole','am_adam','am_fenrir','am_michael','bf_emma','bm_lewis'];
+const CHUNK = 8, LOOK = 8, SR = 24000;
+const HINT = '\n\n(Voice chat: reply in one to three short spoken sentences. Plain words only: no emoji, no markdown, no stage directions.)';
+const KEY = 'chotu-talk.v1';
+
+// ---------- settings ----------
+const cfg = Object.assign({brain:'graydient', persona:'', relay:'', token:'', hint:true,
+  oaiUrl:'', oaiKey:'', oaiModel:'',
+  system:'You are a friendly voice companion. Reply in one to three short spoken sentences. Plain words only: no emoji, no markdown.',
+  voice:'af_heart', model:'int8_all', ctx:true}, JSON.parse(localStorage.getItem(KEY) || '{}'));
+// A relay link can carry its own config in the #hash (kept out of server logs); store it, then scrub the URL.
+{
+  const h = new URLSearchParams(location.hash.slice(1));
+  let touched = false;
+  for (const k of ['relay','t','persona']) if (h.has(k)) { cfg[k === 't' ? 'token' : k] = h.get(k); touched = true; }
+  if (touched) { cfg.brain = 'graydient'; window.history.replaceState(null, '', location.pathname + location.search); }
+}
+const save = () => localStorage.setItem(KEY, JSON.stringify(cfg));
+save();
+
+const fields = ['brain','persona','relay','token','oaiUrl','oaiKey','oaiModel','system','voice','model'];
+$('#voice').innerHTML = VOICES.map(v => `<option>${v}</option>`).join('');
+for (const f of fields) { const el = $('#' + f); el.value = cfg[f]; el.addEventListener('change', () => { cfg[f] = el.value.trim ? el.value.trim() : el.value; if (f === 'system') cfg[f] = el.value; save(); if (f === 'brain') showGroups(); if (f === 'model') loadTTS(); }); }
+for (const [id, k] of [['hint','hint'],['ctx','ctx']]) { $('#' + id).checked = cfg[k]; $('#' + id).addEventListener('change', e => { cfg[k] = e.target.checked; save(); }); }
+function showGroups() { document.querySelectorAll('#settings .grp').forEach(g => g.classList.toggle('on', g.dataset.g === cfg.brain)); }
+showGroups();
+$('#gear').onclick = () => $('#settings').classList.add('open');
+$('#close').onclick = () => $('#settings').classList.remove('open');
+
+// ---------- ui helpers ----------
+const log = $('#log');
+function bubble(cls, text) { const d = document.createElement('div'); d.className = 'b ' + cls; d.textContent = text; log.appendChild(d); log.scrollTop = log.scrollHeight; return d; }
+function status(text, cls = '') { const s = $('#status'); s.textContent = text; s.className = 'chip ' + cls; }
+let state = 'idle';
+const LABEL = {idle:'Tap to talk', listening:'Listening… (tap to stop)', thinking:'Thinking… (tap to skip)', speaking:'Speaking… (tap to interrupt)'};
+function setState(s) { state = s; const t = $('#talk'); t.dataset.s = s; t.textContent = LABEL[s]; $('#end').style.display = convo ? 'block' : 'none'; if (s !== 'listening') $('#caption').textContent = ''; }
+const note = (t, err) => bubble('note' + (err ? ' err' : ''), t);
+
+// ---------- text → phoneme ids (eSpeak-NG → the model's misaki-style phoneme set) ----------
+const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const PUNCT = ';:,.!?¡¿—…"«»“”(){}[]';
+const PUNCT_RE = new RegExp(`(\\s*[${esc(PUNCT)}]+\\s*)+`, 'g');
+function splitKeep(text, re) { const out = []; let last = 0; for (const m of text.matchAll(re)) { if (last < m.index) out.push({match:false, text:text.slice(last, m.index)}); if (m[0].length) out.push({match:true, text:m[0]}); last = m.index + m[0].length; } if (last < text.length) out.push({match:false, text:text.slice(last)}); return out; }
+// espeak IPA → model phonemes. Same table as the official Chotu demo.
+const E2M = [['ʔˌn̩','ʔn'],['ʔn̩','ʔn'],['aɪ','I'],['aʊ','W'],['dʒ','ʤ'],['eɪ','A'],['e','A'],['tʃ','ʧ'],['ɔɪ','Y'],['ʲo','jo'],['ʲə','jə'],['ʲ',''],['ɚ','əɹ'],['r','ɹ'],['x','k'],['ç','k'],['ɬ','l'],['̃','']];
+function toModelPhonemes(s, british) {
+  for (const [a, b] of E2M) s = s.split(a).join(b);
+  s = s.replace(/(\S)̩/gu, 'ᵊ$1').replace(/̩/g, '');
+  s = s.replace(/əl(?=[\s;:,.!?—…"“”()]|$)/gu, 'ᵊl').replace(/ɐ(?![\s;:,.!?—…"“”()]|$)/gu, 'ə');
+  if (british) s = s.split('əʊ').join('Q');
+  s = s.split('oʊ').join('O').split('ɜːɹ').join('ɜɹ').split('ɜː').join('ɜɹ').split('ɪə').join('iə').split('ː').join('');
+  s = s.split('o').join('ɔ');
+  return s.split('ɾ').join('T').split('ʔ').join('t');
+}
+function cleanForSpeech(t) {
+  return t.replace(/\*[^*\n]{1,80}\*/g, ' ')            // *stage directions*
+    .replace(/[`*_#>~|]+/g, ' ').replace(/https?:\/\/\S+/g, ' link ')
+    .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '')
+    .replace(/[‘’]/g, "'").replace(/[“”"«»()\[\]{}]/g, ' ')
+    .replace(/\bMr\./g, 'Mister').replace(/\bMrs\./g, 'Missus').replace(/\bMs\./g, 'Miss').replace(/\bDr\./g, 'Doctor')
+    .replace(/\be\.g\./gi, 'for example').replace(/\bi\.e\./gi, 'that is').replace(/&/g, ' and ').replace(/%/g, ' percent')
+    .replace(/\s+/g, ' ').trim();
+}
+
+// ---------- the TTS engine ----------
+class Chotu {
+  async load(modelKey, progress) {
+    this.ready = false;
+    progress('fetching model…');
+    const [vocab, buf] = await Promise.all([
+      fetch(HF + 'vocab.json').then(r => r.json()),
+      fetch(HF + MODELS[modelKey]).then(r => { if (!r.ok) throw new Error('model download ' + r.status); return r.arrayBuffer(); })]);
+    this.vocab = vocab;
+    progress('starting runtime…');
+    ort.env.wasm.numThreads = 1; ort.env.wasm.proxy = false;
+    this.sess = await ort.InferenceSession.create(new Uint8Array(buf), {executionProviders: ['wasm']});
+    const meta = this.sess.inputMetadata;
+    if (!meta) throw new Error('onnxruntime-web has no inputMetadata; cannot size the streaming state');
+    this.stateSpecs = meta.filter(m => !['phoneme_chunk','voice_vec','commit_len'].includes(m.name));
+    this.outNames = this.sess.outputNames;
+    if (this.outNames.length !== this.stateSpecs.length + 1) throw new Error(`unexpected outputs: ${this.outNames.length} vs ${this.stateSpecs.length}+1`);
+    progress('starting phonemizer…');
+    if (!this.phon) this.phon = (await import('https://cdn.jsdelivr.net/npm/phonemizer@1.2.1/dist/phonemizer.js')).phonemize;
+    await this.phon('hello', 'en-us');           // warm the WASM
+    this.voices = this.voices || {};
+    this.ready = true;
+    this.mb = (buf.byteLength / 1048576).toFixed(2);
+  }
+  async voice(name) {
+    if (!this.voices[name]) { const r = await fetch(`${HF}voices/${name}.bin`); if (!r.ok) throw new Error('voice ' + name + ' ' + r.status); this.voices[name] = new Float32Array(await r.arrayBuffer()); }
+    return this.voices[name];
+  }
+  newStates() {
+    const s = {};
+    for (const m of this.stateSpecs) {
+      const shape = m.shape.map(d => (typeof d === 'number' && d > 0) ? d : 1);
+      const n = shape.reduce((a, b) => a * b, 1);
+      const T = {float32: Float32Array, int64: BigInt64Array, int32: Int32Array, float64: Float64Array}[m.type];
+      if (!T) throw new Error('state type ' + m.type + ' not handled for ' + m.name);
+      s[m.name] = new ort.Tensor(m.type, new T(n), shape);
+    }
+    return s;
+  }
+  async ids(text, british) {
+    const clean = cleanForSpeech(text);
+    if (!clean) return [];
+    const lang = british ? 'en-gb' : 'en-us';
+    const parts = await Promise.all(splitKeep(clean, PUNCT_RE).map(async p => p.match ? p.text : (await this.phon(p.text, lang)).join(' ')));
+    let ipa = parts.join('')
+      .replace(/kəkˈoːɹoʊ/g, 'kˈoʊkəɹoʊ').replace(/kəkˈɔːɹəʊ/g, 'kˈəʊkəɹəʊ')
+      .replace(/(?<=[a-zɹː])(?=hˈʌndɹɪd)/g, ' ').replace(/ z(?=[;:,.!?¡¿—…"«»“” ]|$)/g, 'z')
+      .replace(/(?<=nˈaɪn)ti(?!ː)/g, 'di');
+    ipa = toModelPhonemes(ipa, british).trim();
+    return [...ipa].map(c => this.vocab[c]).filter(v => v !== undefined);
+  }
+  async step(ids, commit, voice, states) {
+    const feeds = {
+      phoneme_chunk: new ort.Tensor('int64', BigInt64Array.from(ids, v => BigInt(v)), [1, ids.length]),
+      voice_vec: new ort.Tensor('float32', voice, [1, 224]),
+      commit_len: new ort.Tensor('int64', BigInt64Array.from([BigInt(commit)]), [1]),
+      ...states};
+    const out = await this.sess.run(feeds);
+    this.stateSpecs.forEach((m, i) => { states[m.name] = out[this.outNames[i + 1]]; });
+    return new Float32Array(out[this.outNames[0]].data);
+  }
+}
+const tts = new Chotu();
+let loading = null;
+function loadTTS() {
+  loading = tts.load(cfg.model, t => status(t)).then(() => { status(`ready · ${tts.mb} MB`, 'ok'); $('#talk').disabled = false; })
+    .catch(e => { console.error(e); status('voice failed: ' + e.message, 'err'); note('Could not start the voice: ' + e.message, true); });
+  return loading;
+}
+
+// ---------- gapless playback ----------
+const player = {
+  ctx: null, next: 0, active: 0, srcs: new Set(), onIdle: null,
+  init() {
+    if (!this.ctx) { const AC = window.AudioContext || window.webkitAudioContext; try { this.ctx = new AC({sampleRate: SR}); } catch { this.ctx = new AC(); } }
+    if (this.ctx.state === 'suspended') this.ctx.resume();
+  },
+  play(f32) {
+    const b = this.ctx.createBuffer(1, f32.length, SR); b.copyToChannel(f32, 0);
+    const s = this.ctx.createBufferSource(); s.buffer = b; s.connect(this.ctx.destination);
+    const t = Math.max(this.ctx.currentTime + 0.03, this.next); s.start(t); this.next = t + b.duration;
+    this.active++; this.srcs.add(s);
+    s.onended = () => { this.srcs.delete(s); this.active--; if (!this.active && this.onIdle) { const f = this.onIdle; this.onIdle = null; f(); } };
+  },
+  stop() { for (const s of this.srcs) { s.onended = null; try { s.stop(); } catch {} } this.srcs.clear(); this.active = 0; this.next = 0; if (this.onIdle) { const f = this.onIdle; this.onIdle = null; f(); } },
+  idle() { return new Promise(r => { if (!this.active) r(); else this.onIdle = r; }); }
+};
+
+// ---------- streaming speaker: text in → audio out, with no sentence-buffering dead air ----------
+class Speaker {
+  constructor(voiceName) {
+    this.voiceName = voiceName; this.british = voiceName.startsWith('b');
+    this.text = ''; this.q = []; this.idBuf = [0]; this.ended = false; this.cancelled = false; this.wake = null;
+    this.t0 = performance.now(); this.ttfa = null; this.genMs = 0; this.audioSec = 0; this.started = false;
+    this.done = this.run();
+  }
+  feed(t) { this.text += t; this.takeSentences(false); this.poke(); }
+  finish() { this.takeSentences(true); this.ended = true; this.poke(); }
+  cancel() { this.cancelled = true; player.stop(); this.poke(); }
+  poke() { if (this.wake) { const w = this.wake; this.wake = null; w(); } }
+  takeSentences(final) {
+    // sentence ends, or a clause end once 40+ chars are waiting (so speech can begin sooner)
+    for (;;) {
+      const m = this.text.match(/^([\s\S]*?[.!?…]+["')\]]*)(\s+|$)/) || this.text.match(/^([\s\S]{40,}?[,;:—])\s+/) || this.text.match(/^([\s\S]*?)\n+/);
+      if (!m || (m[2] === '' && !final)) break;
+      const s = m[1]; this.text = this.text.slice(m[0].length);
+      if (s.trim()) this.q.push(s);
+    }
+    if (final && this.text.trim()) { this.q.push(this.text); this.text = ''; }
+  }
+  async flush(voice, force) {
+    while (!this.cancelled && this.idBuf.length >= (force ? 1 : CHUNK + LOOK)) {
+      const commit = Math.min(CHUNK, this.idBuf.length);
+      const chunk = this.idBuf.slice(0, Math.min(this.idBuf.length, commit + LOOK));
+      const t = performance.now();
+      const audio = await tts.step(chunk, commit, voice, this.states);
+      this.genMs += performance.now() - t;
+      this.idBuf.splice(0, commit);
+      if (this.cancelled) return;
+      player.play(audio); this.audioSec += audio.length / SR;
+      if (this.ttfa == null) { this.ttfa = performance.now() - this.t0; onFirstAudio(); }
+      await new Promise(r => setTimeout(r, 0));   // let the UI breathe between chunks
+    }
+  }
+  async run() {
+    try {
+      const voice = await tts.voice(this.voiceName);
+      this.states = tts.newStates();
+      while (!this.cancelled) {
+        if (this.q.length) { const ids = await tts.ids(this.q.shift(), this.british); this.idBuf.push(...ids); await this.flush(voice, false); }
+        else if (this.ended) { this.idBuf.push(0); await this.flush(voice, true); break; }
+        else await new Promise(r => { this.wake = r; });
+      }
+      if (!this.cancelled) await player.idle();
+    } catch (e) { this.error = e; console.error(e); }
+    return this;
+  }
+}
+function onFirstAudio() { if (convo || state === 'thinking') setState('speaking'); }
+
+// ---------- brains ----------
+const sessionId = 'chotu-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+let abort = null;
+const turns = [];
+function graydientPrompt(text) {
+  const recent = turns.slice(-6);
+  const ctx = (cfg.ctx && recent.length) ? 'Conversation so far:\n' + recent.map(t => (t.role === 'user' ? 'User: ' : 'You: ') + t.content).join('\n') + '\n\nThe user now says: ' : '';
+  return ctx + text + (cfg.hint ? HINT : '');
+}
+async function askGraydient(text) {
+  if (!cfg.persona) throw new Error('Set the persona slug in Settings.');
+  const base = (cfg.relay || '').replace(/\/+$/, '');
+  const r = await fetch(base + '/api/chat', {method: 'POST', signal: abort.signal,
+    headers: {'content-type': 'application/json', 'x-token': cfg.token},
+    body: JSON.stringify({persona: cfg.persona, prompt: graydientPrompt(text), session_id: sessionId})});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || ('relay answered ' + r.status));
+  if (!j.text) throw new Error('the persona sent back an empty reply (see the persona\'s NSFW/model settings)');
+  return j.text;
+}
+async function* askOpenAI(userText) {
+  if (!cfg.oaiUrl || !cfg.oaiModel) throw new Error('Fill in the base URL and model in Settings.');
+  turns.push({role: 'user', content: userText});
+  const r = await fetch(cfg.oaiUrl.replace(/\/+$/, '') + '/chat/completions', {method: 'POST', signal: abort.signal,
+    headers: {'content-type': 'application/json', ...(cfg.oaiKey ? {authorization: 'Bearer ' + cfg.oaiKey} : {})},
+    body: JSON.stringify({model: cfg.oaiModel, stream: true, messages: [{role: 'system', content: cfg.system}, ...turns.slice(-20)]})});
+  if (!r.ok) throw new Error('endpoint answered ' + r.status + ': ' + (await r.text()).slice(0, 160));
+  const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '', full = '';
+  for (;;) {
+    const {done, value} = await rd.read(); if (done) break;
+    buf += dec.decode(value, {stream: true});
+    let i; while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!line.startsWith('data:') || line.includes('[DONE]')) continue;
+      try { const d = JSON.parse(line.slice(5)).choices?.[0]?.delta?.content; if (d) { full += d; yield d; } } catch {}
+    }
+  }
+  turns.push({role: 'assistant', content: full});
+}
+
+// ---------- the conversation loop ----------
+const SRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+let convo = false, rec = null, speaker = null, wakeLock = null, quickEnds = 0;
+
+async function handleUser(text) {
+  bubble('me', text); setState('thinking');
+  abort = new AbortController();
+  const sp = speaker = new Speaker(cfg.voice);
+  const b = bubble('bot', '…');
+  try {
+    if (cfg.brain === 'openai') { let full = ''; for await (const d of askOpenAI(text)) { full += d; b.textContent = full; log.scrollTop = log.scrollHeight; sp.feed(d); } }
+    else { const reply = cfg.brain === 'echo' ? text : await askGraydient(text); b.textContent = reply; if (cfg.brain === 'graydient') turns.push({role: 'user', content: text}, {role: 'assistant', content: reply}); sp.feed(reply); }
+    sp.finish();
+    await sp.done;
+    if (sp.error) throw sp.error;
+    if (sp.ttfa != null && sp.audioSec > 0) $('#metrics').textContent = `first audio ${Math.round(sp.ttfa)} ms · ${(sp.audioSec / (sp.genMs / 1000)).toFixed(0)}× real-time on this device`;
+  } catch (e) {
+    if (e.name !== 'AbortError') { b.textContent = e.message; b.classList.add('err'); }
+    sp.cancel();
+  }
+  if (speaker !== sp) return;           // interrupted: the tap handler already moved on
+  speaker = null;
+  if (convo) listen(); else setState('idle');
+}
+
+function listen() {
+  if (!SRec) { note('This browser has no speech recognition — type instead (Chrome on Android or Safari on iPhone have it).', true); endConvo(); return; }
+  const r = rec = new SRec(); r.lang = 'en-US'; r.interimResults = true; r.continuous = false;
+  let finalText = '', t0 = Date.now();
+  r.onresult = e => { let interim = ''; for (let i = e.resultIndex; i < e.results.length; i++) { const x = e.results[i]; if (x.isFinal) finalText += x[0].transcript; else interim += x[0].transcript; } $('#caption').textContent = finalText + interim; };
+  r.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { note('Microphone or speech recognition is blocked for this site.', true); endConvo(); } else if (!['no-speech', 'aborted'].includes(e.error)) note('Speech recognition: ' + e.error, true); };
+  r.onend = () => {
+    if (rec !== r || !convo || state !== 'listening') return;
+    const t = finalText.trim();
+    if (t) { quickEnds = 0; handleUser(t); return; }
+    quickEnds = (Date.now() - t0 < 700) ? quickEnds + 1 : 0;
+    if (quickEnds >= 5) { note('Speech recognition keeps stopping — tap to talk again.', true); endConvo(); return; }
+    setTimeout(() => { if (rec === r && convo && state === 'listening') listen(); }, 200);
+  };
+  setState('listening');
+  try { r.start(); } catch (e) { note('Could not start listening: ' + e.message, true); endConvo(); }
+}
+
+async function startConvo() {
+  player.init(); convo = true;
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+  await loading;
+  if (!tts.ready) { convo = false; return; }
+  listen();
+}
+function endConvo() {
+  convo = false; try { rec?.abort(); } catch {} rec = null;
+  speaker?.cancel(); speaker = null; abort?.abort(); player.stop();
+  try { wakeLock?.release(); } catch {} wakeLock = null;
+  setState('idle');
+}
+$('#talk').onclick = () => {
+  player.init();
+  if (!convo) return startConvo();
+  if (state === 'listening') return endConvo();
+  // thinking or speaking → barge in
+  const sp = speaker; speaker = null; abort?.abort(); sp?.cancel(); player.stop();
+  listen();
+};
+$('#end').onclick = endConvo;
+document.addEventListener('visibilitychange', async () => { if (!document.hidden && convo && !wakeLock) { try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {} } });
+
+// typed messages use the same path
+async function typed() {
+  const t = $('#typed').value.trim(); if (!t || !tts.ready) return;
+  $('#typed').value = ''; player.init();
+  if (convo) { try { rec?.abort(); } catch {} rec = null; speaker?.cancel(); abort?.abort(); player.stop(); }
+  handleUser(t);
+}
+$('#send').onclick = typed;
+$('#typed').addEventListener('keydown', e => { if (e.key === 'Enter') typed(); });
+
+$('#test').onclick = async () => {
+  player.init(); await loading; if (!tts.ready) return;
+  $('#settings').classList.remove('open');
+  const sp = new Speaker(cfg.voice); speaker = sp;
+  sp.feed('Hello! This is Chotu, a tiny voice running entirely on your device. '); sp.feed('Tell me something interesting.'); sp.finish();
+  await sp.done; if (speaker === sp) speaker = null;
+  if (sp.ttfa != null) $('#metrics').textContent = `first audio ${Math.round(sp.ttfa)} ms · ${(sp.audioSec / (sp.genMs / 1000)).toFixed(0)}× real-time on this device`;
+};
+$('#reset').onclick = () => { log.innerHTML = ''; turns.length = 0; $('#settings').classList.remove('open'); };
+
+bubble('note', 'Chotu only speaks — your browser listens, a brain you pick answers, and Chotu voices the reply, all streamed sentence by sentence.');
+if (!SRec) note('No speech recognition in this browser: typing works, tap-to-talk will not.', true);
+window.__chotu = {tts, player, Speaker, cfg};     // handy for poking from the console
+loadTTS();
+</script>
+</body>
+</html>
