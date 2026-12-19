@@ -39,9 +39,13 @@ To use the hosted page instead of the tunnel's own copy, open it with `#relay=<t
 
 **Any OpenAI-compatible endpoint (streams, voice starts before the reply ends):** in settings pick *OpenAI-compatible*, fill in base URL, key and model. The key is kept in this browser only. The endpoint must allow CORS.
 
+## A ready-made fast persona
+
+`persona/chotu-voice/` holds the prompt files for a voice persona (named `chotu-voice` on the author's Graydient account; it is private, so create your own from these files). It answers in one to three short spoken sentences, understands the "conversation so far" format this page sends, tolerates speech-recognition slips, and runs on `google/gemini-3.1-flash-lite`. Measured: 1.5 to 2.4 s per reply from Graydient, about 3.5 to 4.5 s round trip through a tunnel. Create it with the `graydient archive bot` CLI (`new <name> --base Blank`, then `edit` with `--behavior-file`, `--command-text-file`, `--personality-file`, `--memory false --auto false --commands say --nsfw false`).
+
 ## Notes and known limits
 
-- **Pick a fast persona.** Replies from Graydient are not streamed, and the persona's model sets the latency. One test persona took about 9 s per reply, which is too slow for conversation. Give a voice persona a fast, non-thinking model (small "flash"-class or turbo models answer in roughly 1 to 3 s).
+- **Pick a fast persona.** Replies from Graydient are not streamed, and the persona's model sets the latency. One test persona took about 9 s per reply, which is too slow for conversation. Give a voice persona a fast, non-thinking model (small "flash"-class or turbo models answer in roughly 1 to 3 s); `persona/chotu-voice` is tuned for that.
 - **Graydient's chat API keeps no conversation memory between calls** (`session_id` did not carry context in a quick test with a JSON-style game persona, so treat that as unconfirmed). The page therefore sends the last 6 turns with each message; untick that in settings for personas that keep their own memory or expect a strict input shape.
 - The page appends a short "reply in one to three spoken sentences, no emoji" hint to each message (untick to disable).
 - Text is cleaned before speaking (markdown, emoji and `*stage directions*` are dropped).

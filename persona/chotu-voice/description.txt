@@ -1,0 +1,1 @@
+A fast, chatty voice companion made for talking out loud. It answers in one to three short spoken sentences with no lists, markdown or emoji, copes with speech-recognition slips, and treats earlier turns sent in the message as the conversation so far. Built for the Chotu Talk phone page.
