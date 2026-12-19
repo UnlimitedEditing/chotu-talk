@@ -111,11 +111,12 @@ button{font:inherit;cursor:pointer}
   <label for="pause">Wait this long after I stop talking before answering</label>
   <select id="pause">
     <option value="0.7">0.7 s (snappy, may cut you off)</option>
-    <option value="1">1 s</option>
-    <option value="1.5">1.5 s (default)</option>
+    <option value="1">1 s (default)</option>
+    <option value="1.5">1.5 s</option>
     <option value="2">2 s</option>
     <option value="3">3 s (for slow, thoughtful speech)</option>
   </select>
+  <label><input type="checkbox" id="early" style="width:auto;margin-right:8px">Start answering early, during the pause (faster; costs an extra persona call when you keep talking)</label>
   <label><input type="checkbox" id="ptt" style="width:auto;margin-right:8px">Hold the button to talk (for noisy places; skips voice detection)</label>
   <p class="help">On-device ears download about 45 MB the first time you start a conversation. Headphones give the cleanest talk-over.</p>
 
@@ -153,7 +154,8 @@ const KEY = 'chotu-talk.v1';
 const cfg = Object.assign({brain:'echo', persona:'', relay:'', token:'', hint:true,
   oaiUrl:'', oaiKey:'', oaiModel:'',
   system:'You are a friendly voice companion. Reply in one to three short spoken sentences. Plain words only: no emoji, no markdown.',
-  voice:'af_heart', model:'int8_all', ctx:true, ptt:false, ears:'local', barge:'normal', pause:'1.5', engine:'chotu'}, JSON.parse(localStorage.getItem(KEY) || '{}'));
+  voice:'af_heart', model:'int8_all', ctx:true, ptt:false, ears:'local', barge:'normal', pause:'1', engine:'chotu', early:true, v:2}, JSON.parse(localStorage.getItem(KEY) || '{}'));
+if (!cfg.v || cfg.v < 2) { cfg.pause = '1'; cfg.v = 2; }          // 12-20: 1 s is the new default pause
 if (cfg.brain === 'graydient' && !cfg.persona) cfg.brain = 'echo';   // older saved default that cannot work yet
 // A relay link can carry its own config in the #hash (kept out of server logs); store it, then scrub the URL.
 {
@@ -168,7 +170,7 @@ save();
 const fields = ['brain','persona','relay','token','oaiUrl','oaiKey','oaiModel','system','voice','model','ears','barge','pause','engine'];
 $('#voice').innerHTML = VOICES.map(v => `<option>${v}</option>`).join('');
 for (const f of fields) { const el = $('#' + f); el.value = cfg[f]; el.addEventListener('change', () => { cfg[f] = el.value.trim ? el.value.trim() : el.value; if (f === 'system') cfg[f] = el.value; save(); if (f === 'brain') showGroups(); if (f === 'model') loadTTS(); }); }
-for (const [id, k] of [['hint','hint'],['ctx','ctx'],['ptt','ptt']]) { $('#' + id).checked = cfg[k]; $('#' + id).addEventListener('change', e => { cfg[k] = e.target.checked; save(); }); }
+for (const [id, k] of [['hint','hint'],['ctx','ctx'],['ptt','ptt'],['early','early']]) { $('#' + id).checked = cfg[k]; $('#' + id).addEventListener('change', e => { cfg[k] = e.target.checked; save(); }); }
 function showGroups() { document.querySelectorAll('#settings .grp').forEach(g => g.classList.toggle('on', g.dataset.g === cfg.brain)); }
 showGroups();
 $('#gear').onclick = () => $('#settings').classList.add('open');
@@ -284,7 +286,7 @@ function loadTTS() {
 const VAD_URL = 'https://huggingface.co/onnx-community/silero-vad/resolve/main/onnx/model.onnx';
 const FRAME = 512, PRE = 10, END_SIL = 20, MIN_SPEECH = 8, MAX_SEG = 25 * 16000 / FRAME;
 class Ears {
-  constructor() { this.loaded = false; this.running = false; this.botActive = false; this.onBarge = () => {}; this.onUtterance = () => {}; this.asrQ = Promise.resolve(); }
+  constructor() { this.loaded = false; this.running = false; this.botActive = false; this.onBarge = () => {}; this.onUtterance = () => {}; this.onSpeculate = () => {}; this.onSpeculateCancel = () => {}; this.asrQ = Promise.resolve(); this.specFired = false; this.specCount = 0; this.lastSpeechAt = 0; }
   async load(progress) {
     if (this.loaded) return;
     progress('loading ears: voice detector…');
@@ -371,14 +373,22 @@ class Ears {
       return;
     }
     this.seg.push(fr);
-    if (p >= 0.5) { this.sil = 0; this.speechFrames++; } else if (p < 0.35) this.sil++;     // 0.35–0.5 is a quiet word ending: neither speech nor silence
-    if (this.sil >= Math.round((Number(cfg.pause) || 1.5) * 16000 / FRAME) || this.seg.length >= MAX_SEG) {
-      const frames = this.seg, speech = this.speechFrames; this.seg = null; this.run = 0; this.resetVad();
-      if (speech < MIN_SPEECH) return;                      // a click or cough, not an utterance
-      const keep = frames.slice(0, Math.max(PRE, frames.length - Math.max(0, this.sil - 12)));   // keep ~0.4 s of tail so soft word endings survive
-      const out = new Float32Array(keep.length * FRAME); keep.forEach((f, i) => out.set(f, i * FRAME));
-      this.onUtterance(out);
+    if (p >= 0.5) { this.sil = 0; this.speechFrames++; this.lastSpeechAt = performance.now(); if (this.specFired) { this.specFired = false; this.onSpeculateCancel(); } }
+    else if (p < 0.35) this.sil++;     // 0.35–0.5 is a quiet word ending: neither speech nor silence
+    const endN = Math.round((Number(cfg.pause) || 1) * 16000 / FRAME), specN = Math.round(0.35 * 16000 / FRAME);
+    // Early start: after 0.35 s of quiet, hand the audio so far to the app, which starts transcribing and asking the brain while we keep waiting.
+    if (cfg.early && !cfg.ptt && !this.specFired && this.sil === specN && endN - specN >= 6 && this.speechFrames >= MIN_SPEECH && this.specCount < 3) {
+      this.specFired = true; this.specCount++; this.onSpeculate(this.buildAudio(this.seg, this.sil));
     }
+    if (this.sil >= endN || this.seg.length >= MAX_SEG) {
+      const frames = this.seg, speech = this.speechFrames, sil = this.sil; this.seg = null; this.run = 0; this.resetVad(); this.specFired = false; this.specCount = 0;
+      if (speech < MIN_SPEECH) { this.onSpeculateCancel(); return; }       // a click or cough, not an utterance
+      this.onUtterance(this.buildAudio(frames, sil));
+    }
+  }
+  buildAudio(frames, sil) {
+    const keep = frames.slice(0, Math.max(PRE, frames.length - Math.max(0, sil - 12)));   // keep ~0.4 s of tail so soft word endings survive
+    const out = new Float32Array(keep.length * FRAME); keep.forEach((f, i) => out.set(f, i * FRAME)); return out;
   }
   pttStart() { this.pttBuf = []; }
   async pttEnd() {
@@ -424,15 +434,20 @@ async function kokoroPcm(text, voice, signal) {
 
 // ---------- streaming speaker: text in → audio out, with no sentence-buffering dead air ----------
 class Speaker {
-  constructor(voiceName) {
+  constructor(voiceName, opts) {
     this.voiceName = voiceName; this.british = voiceName.startsWith('b');
     this.text = ''; this.q = []; this.idBuf = [0]; this.ended = false; this.cancelled = false; this.wake = null;
     this.t0 = performance.now(); this.ttfa = null; this.genMs = 0; this.audioSec = 0; this.started = false; this.ctl = new AbortController(); this.kFailed = false;
+    this.hold = !!(opts && opts.hold); this.held = []; this.firstAudioAt = null; this.releasedP = new Promise(r => { this._rel = r; }); if (!this.hold) this._rel();
     this.done = this.run();
   }
   feed(t) { this.text += t; this.takeSentences(false); this.poke(); }
   finish() { this.takeSentences(true); this.ended = true; this.poke(); }
-  cancel() { this.cancelled = true; this.ctl.abort(); player.stop(); this.poke(); }
+  cancel() { this.cancelled = true; this.ctl.abort(); this.held = []; this._rel(); player.stop(); this.poke(); }
+  // Audio made while 'held' (an early start) is kept back until the app decides the user really has finished.
+  out(f) { this.audioSec += f.length / SR; if (this.hold) this.held.push(f); else this.emit(f); }
+  emit(f) { player.play(f); if (this.ttfa == null) { this.ttfa = performance.now() - this.t0; this.firstAudioAt = performance.now(); onFirstAudio(); } }
+  release() { if (!this.hold) return; this.hold = false; const h = this.held; this.held = []; for (const f of h) this.emit(f); this._rel(); }
   poke() { if (this.wake) { const w = this.wake; this.wake = null; w(); } }
   takeSentences(final) {
     // sentence ends, or a clause end once 40+ chars are waiting (so speech can begin sooner)
@@ -453,8 +468,7 @@ class Speaker {
       this.genMs += performance.now() - t;
       this.idBuf.splice(0, commit);
       if (this.cancelled) return;
-      player.play(audio); this.audioSec += audio.length / SR;
-      if (this.ttfa == null) { this.ttfa = performance.now() - this.t0; onFirstAudio(); }
+      this.out(audio);
       await new Promise(r => setTimeout(r, 0));   // let the UI breathe between chunks
     }
   }
@@ -470,7 +484,7 @@ class Speaker {
               const f = await kokoroPcm(cleanForSpeech(sentence), this.voiceName, this.ctl.signal);
               this.genMs += performance.now() - t;
               if (this.cancelled) break;
-              if (f.length) { player.play(f); this.audioSec += f.length / SR; if (this.ttfa == null) { this.ttfa = performance.now() - this.t0; onFirstAudio(); } }
+              if (f.length) this.out(f);
               continue;
             } catch (e) {
               if (this.cancelled) break;
@@ -482,7 +496,7 @@ class Speaker {
         } else if (this.ended) { if (voice) { this.idBuf.push(0); await this.flush(voice, true); } break; }
         else await new Promise(r => { this.wake = r; });
       }
-      if (!this.cancelled) await player.idle();
+      if (!this.cancelled) { await this.releasedP; if (!this.cancelled) await player.idle(); }
     } catch (e) { this.error = e; console.error(e); }
     return this;
   }
@@ -498,12 +512,12 @@ function graydientPrompt(text) {
   const ctx = (cfg.ctx && recent.length) ? 'Conversation so far:\n' + recent.map(t => (t.role === 'user' ? 'User: ' : 'You: ') + t.content).join('\n') + '\n\nThe user now says: ' : '';
   return ctx + text + (cfg.hint ? HINT : '');
 }
-async function askGraydient(text) {
+async function askGraydient(text, signal) {
   if (!cfg.persona) throw new Error('Set the persona slug in Settings.');
   const base = (cfg.relay || '').replace(/\/+$/, '');
   let r;
   try {
-    r = await fetch(base + '/api/chat', {method: 'POST', signal: abort.signal,
+    r = await fetch(base + '/api/chat', {method: 'POST', signal,
       headers: {'content-type': 'application/json', 'x-token': cfg.token},
       body: JSON.stringify({persona: cfg.persona, prompt: graydientPrompt(text), session_id: sessionId})});
   } catch (e) { if (e.name === 'AbortError') throw e; throw new Error('Could not reach the relay' + (base ? ' at ' + base : '') + '. Is start-phone.ps1 still running on your PC?'); }
@@ -513,12 +527,11 @@ async function askGraydient(text) {
   if (!j.text) throw new Error('the persona sent back an empty reply (see the persona\'s NSFW/model settings)');
   return j.text;
 }
-async function* askOpenAI(userText) {
+async function* askOpenAI(userText, signal) {
   if (!cfg.oaiUrl || !cfg.oaiModel) throw new Error('Fill in the base URL and model in Settings.');
-  turns.push({role: 'user', content: userText});
-  const r = await fetch(cfg.oaiUrl.replace(/\/+$/, '') + '/chat/completions', {method: 'POST', signal: abort.signal,
+  const r = await fetch(cfg.oaiUrl.replace(/\/+$/, '') + '/chat/completions', {method: 'POST', signal,
     headers: {'content-type': 'application/json', ...(cfg.oaiKey ? {authorization: 'Bearer ' + cfg.oaiKey} : {})},
-    body: JSON.stringify({model: cfg.oaiModel, stream: true, messages: [{role: 'system', content: cfg.system}, ...turns.slice(-20)]})});
+    body: JSON.stringify({model: cfg.oaiModel, stream: true, messages: [{role: 'system', content: cfg.system}, ...turns.slice(-20), {role: 'user', content: userText}]})});
   if (!r.ok) throw new Error('endpoint answered ' + r.status + ': ' + (await r.text()).slice(0, 160));
   const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '', full = '';
   for (;;) {
@@ -530,33 +543,52 @@ async function* askOpenAI(userText) {
       try { const d = JSON.parse(line.slice(5)).choices?.[0]?.delta?.content; if (d) { full += d; yield d; } } catch {}
     }
   }
-  turns.push({role: 'assistant', content: full});
 }
 
 // ---------- the conversation loop ----------
 const SRec = window.SpeechRecognition || window.webkitSpeechRecognition;
 let convo = false, rec = null, speaker = null, wakeLock = null, quickEnds = 0;
 
-async function handleUser(text) {
-  bubble('me', text); setState('thinking');
-  abort = new AbortController();
-  const sp = speaker = new Speaker(cfg.voice);
-  const b = bubble('bot', '…');
-  try {
-    if (cfg.brain === 'openai') { let full = ''; for await (const d of askOpenAI(text)) { full += d; b.textContent = full; log.scrollTop = log.scrollHeight; sp.feed(d); } }
-    else { const reply = cfg.brain === 'echo' ? text : await askGraydient(text); b.textContent = reply; if (cfg.brain === 'graydient') turns.push({role: 'user', content: text}, {role: 'assistant', content: reply}); sp.feed(reply); }
-    sp.finish();
-    await sp.done;
-    if (sp.error) throw sp.error;
-    if (sp.ttfa != null && sp.audioSec > 0) $('#metrics').textContent = `first audio ${Math.round(sp.ttfa)} ms` + (sp.genMs > 0 ? ` · ${(sp.audioSec / (sp.genMs / 1000)).toFixed(0)}× real-time${cfg.engine === 'kokoro' ? ' (incl. network)' : ' on this device'}` : '');
-  } catch (e) {
-    if (e.name !== 'AbortError') { b.textContent = e.message; b.classList.add('err'); }
-    sp.cancel();
-  }
+// A "turn" is one question and its spoken answer. It can be prepared early (held back) and then committed or thrown away.
+function startTurn(text, opts) {
+  const ctl = new AbortController(), sp = new Speaker(cfg.voice, opts);
+  const turn = {text, sp, ctl, reply: '', me: null, bot: null, error: null, voiceEndAt: 0};
+  turn.promise = (async () => {
+    try {
+      if (cfg.brain === 'openai') { for await (const d of askOpenAI(text, ctl.signal)) { turn.reply += d; if (turn.bot) { turn.bot.textContent = turn.reply; log.scrollTop = log.scrollHeight; } sp.feed(d); } }
+      else { turn.reply = cfg.brain === 'echo' ? text : await askGraydient(text, ctl.signal); if (turn.bot) turn.bot.textContent = turn.reply; sp.feed(turn.reply); }
+      sp.finish(); await sp.done; if (sp.error) throw sp.error;
+    } catch (e) { turn.error = e; }
+  })();
+  return turn;
+}
+function commitTurn(turn) {
+  turn.me = bubble('me', turn.text); turn.bot = bubble('bot', turn.reply || '…');
+  speaker = turn.sp; abort = turn.ctl; setState('thinking');
+  turn.sp.release();
+}
+async function finishTurn(turn) {
+  const sp = turn.sp;
+  await turn.promise;
+  if (turn.error && turn.error.name !== 'AbortError') { turn.bot.textContent = turn.error.message; turn.bot.classList.add('err'); sp.cancel(); }
+  else if (!turn.error && !sp.cancelled && turn.reply && cfg.brain !== 'echo') { turns.push({role: 'user', content: turn.text}, {role: 'assistant', content: turn.reply}); }
   if (speaker !== sp) return;           // interrupted: the tap handler already moved on
+  if (!turn.error && sp.ttfa != null && sp.audioSec > 0) {
+    const bits = [];
+    if (turn.voiceEndAt && sp.firstAudioAt) bits.push(`reply began ${((sp.firstAudioAt - turn.voiceEndAt) / 1000).toFixed(1)} s after you stopped`); else bits.push(`first audio ${Math.round(sp.ttfa)} ms`);
+    if (sp.genMs > 0) bits.push(`${(sp.audioSec / (sp.genMs / 1000)).toFixed(0)}× real-time${cfg.engine === 'kokoro' ? ' (incl. network)' : ' on this device'}`);
+    $('#metrics').textContent = bits.join(' · ');
+  }
   speaker = null;
   if (convo) resumeListening(); else setState('idle');
 }
+async function handleUser(text, voiceEndAt) {
+  const t = startTurn(text); t.voiceEndAt = voiceEndAt || 0; commitTurn(t); await finishTurn(t);
+}
+
+// Early start: while the user is quiet but not yet "done", transcribe and ask the brain in the background (held back, silent).
+let spec = null;
+function specCancel() { if (!spec) return; const s = spec; spec = null; s.cancelled = true; if (s.turn) { s.turn.ctl.abort(); s.turn.sp.cancel(); } }
 
 function listen() {
   if (!SRec) { note('This browser has no speech recognition — type instead (Chrome on Android or Safari on iPhone have it).', true); endConvo(); return; }
@@ -577,17 +609,34 @@ function listen() {
 }
 
 let epoch = 0;
-function interrupt() { epoch++; const sp = speaker; speaker = null; abort?.abort(); sp?.cancel(); player.stop(); }
+function interrupt() { epoch++; specCancel(); const sp = speaker; speaker = null; abort?.abort(); sp?.cancel(); player.stop(); }
 function resumeListening() { if (cfg.ears === 'local') setState('listening'); else listen(); }
 ears.onBarge = () => { if (!convo) return; interrupt(); setState('listening'); $('#caption').textContent = '…'; };
+ears.onSpeculate = audio => {
+  if (!convo || !cfg.early || cfg.ptt) return;
+  specCancel();
+  const s = spec = {cancelled: false, turn: null};
+  s.textP = ears.transcribe(audio).then(text => {
+    if (s.cancelled || isJunk(text)) return null;
+    s.turn = startTurn(text, {hold: true}); return s.turn;
+  }).catch(() => null);
+};
+ears.onSpeculateCancel = () => specCancel();
 ears.onUtterance = async audio => {
   if (!convo) return;
   const mine = ++epoch; setState('thinking'); $('#caption').textContent = '';
+  const early = spec; spec = null;
+  if (early && !early.cancelled) {                         // the early start is still valid: the user really did stop
+    const turn = await early.textP;
+    if (mine !== epoch || !convo || early.cancelled) { if (turn) { turn.ctl.abort(); turn.sp.cancel(); } return; }
+    if (!turn) { setState('listening'); return; }
+    turn.voiceEndAt = ears.lastSpeechAt; commitTurn(turn); finishTurn(turn); return;
+  }
   let text = '';
   try { text = await ears.transcribe(audio); } catch (e) { console.error(e); note('Could not transcribe that: ' + e.message, true); }
   if (mine !== epoch || !convo) return;                  // the user spoke again, or ended the call
   if (isJunk(text)) { setState('listening'); return; }
-  handleUser(text);
+  handleUser(text, ears.lastSpeechAt);
 };
 async function startConvo(streamOverride) {
   player.init(); convo = true;
@@ -608,7 +657,7 @@ async function startConvo(streamOverride) {
   } else listen();
 }
 function endConvo() {
-  convo = false; ears.stop(); epoch++; try { rec?.abort(); } catch {} rec = null;
+  convo = false; ears.stop(); epoch++; specCancel(); try { rec?.abort(); } catch {} rec = null;
   speaker?.cancel(); speaker = null; abort?.abort(); player.stop();
   try { wakeLock?.release(); } catch {} wakeLock = null;
   setState('idle');

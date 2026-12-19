@@ -12,6 +12,15 @@ A phone-friendly page for talking to an AI persona out loud, using [Chotu-TTS v0
 
 The brain's reply is voiced as it arrives.
 
+## Faster replies: early start
+
+After you stop talking the page waits 1 s (setting: 0.7 to 3 s) before deciding you are done. Waiting, transcribing, asking the brain and speaking the first sentence used to happen one after another. With *Start answering early* (on by default) the page starts the transcription and the brain call after **0.35 s** of quiet, and holds the resulting audio back until the full pause has passed:
+
+- You really stopped: the answer is already on its way, so speech starts about 1.2 s sooner. Measured with a simulated mic and a brain that takes 1.5 s: 3.6 s after you stop without it, 2.5 s with it.
+- You paused and carried on: the early attempt is cancelled (the request is aborted and the relay drops the call), and only the full sentence is answered. At most 3 early attempts per utterance.
+
+It costs one extra, discarded persona call whenever you pause mid-thought. It does not guess a reply from the first part of a sentence you are still saying, because that usually answers the wrong question.
+
 ## Noisy places: hold to talk
 
 Voice detection can mistake engine noise, crowds or music for speech. In settings tick *Hold the button to talk*: the mic then records only while you hold the button, and noise in between is ignored (tested with loud noise and accidental taps). Hold the button while Chotu is speaking to interrupt it.
@@ -60,7 +69,7 @@ Setup used here (Python 3.14, CUDA PyTorch already installed): `python -m venv -
 - Phonemes come from eSpeak-NG mapped to the model's phoneme set with the same table the official demo uses. Output was checked by transcribing it with Whisper: clear and accurate on ordinary sentences. Rare names and words may be off.
 - Eight voices (US and UK). Voices are 224-float vectors and can be blended, which this page doesn't expose yet.
 - **Measured (desktop browser, single-threaded WASM, simulated mic):** the bot goes silent about 0.5 s after you start speaking (0.9 s from the start of a test clip that had 0.4 s of leading silence); Moonshine transcribes a 5 s utterance in about 0.65 s; a reply starts about 0.7 s after you stop talking (not counting the brain). A phone will be slower, and I have not timed one.
-- A pause longer than about 0.65 s ends your turn. Whisper-tiny was rejected for the ears because it pads every clip to 30 s (3.1 s for a 5 s clip, versus 0.65 s for Moonshine).
+- A pause longer than the *Wait this long* setting (default 1 s) ends your turn. Whisper-tiny was rejected for the ears because it pads every clip to 30 s (3.1 s for a 5 s clip, versus 0.65 s for Moonshine).
 - Speech recognition makes ordinary mistakes (in one run "I would like" came back as "It would like").
 - Newer builds (v0.5, v0.6) exist; the official demo lists v0.6 with voice cloning, which could give each persona its own voice. Not wired in here.
 

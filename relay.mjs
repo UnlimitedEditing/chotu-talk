@@ -40,11 +40,11 @@ const okToken = t => { const a = Buffer.from(String(t || '')), b = Buffer.from(T
 let chain = Promise.resolve();
 const serial = fn => { const run = chain.then(fn, fn); chain = run.catch(() => {}); return run; };
 
-async function chat(persona, prompt, sessionId) {
+async function chat(persona, prompt, sessionId, signal) {
   const t0 = Date.now();
   const r = await fetch(BASE + 'chat/', {
     method: 'POST',
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.any([AbortSignal.timeout(60_000), signal]),
     headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, accept: 'application/vnd.api+json' },
     body: JSON.stringify({ persona, prompt, sync: true, session_id: sessionId || `chotu-${Date.now()}` }),
   });
@@ -86,11 +86,13 @@ http.createServer(async (req, res) => {
     const persona = String(j.persona || '').trim(), prompt = String(j.prompt || '').trim();
     if (!persona || !prompt) return send(res, 400, { error: 'persona and prompt are required' });
     if (ALLOWED.length && !ALLOWED.includes(persona)) return send(res, 403, { error: 'persona not allowed by this relay' });
+    // If the page gives up (an early start the user talked over), stop the upstream call and free the line at once.
+    const ctl = new AbortController(); res.on('close', () => { if (!res.writableFinished) ctl.abort(); });
     try {
-      const out = await serial(() => chat(persona, prompt, j.session_id));
+      const out = await serial(() => { if (ctl.signal.aborted) throw new Error('client left'); return chat(persona, prompt, j.session_id, ctl.signal); });
       console.log(`${new Date().toISOString()} ${persona} ${out.seconds.toFixed(1)}s ${out.text.length} chars`);
       return send(res, 200, out);
-    } catch (e) { console.error(e.message); return send(res, e.status || 500, { error: e.message }); }
+    } catch (e) { if (ctl.signal.aborted) return; console.error(e.message); return send(res, e.status || 500, { error: e.message }); }
   }
   send(res, 404, { error: 'not found' });
 }).listen(PORT, () => {
