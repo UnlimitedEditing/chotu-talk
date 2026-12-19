@@ -97,6 +97,19 @@ button{font:inherit;cursor:pointer}
     <textarea id="system"></textarea>
   </div>
 
+  <label for="ears">Ears</label>
+  <select id="ears">
+    <option value="local">On-device: voice detector + Moonshine (talk over it to interrupt)</option>
+    <option value="browser">Browser recognition (cloud, no talk-over)</option>
+  </select>
+  <label for="barge">Talk-over (barge-in) sensitivity</label>
+  <select id="barge">
+    <option value="normal">Normal (about 0.3 s of speech interrupts)</option>
+    <option value="strict">Strict (0.5 s; use on speaker without headphones)</option>
+    <option value="off">Off (tap the button to interrupt)</option>
+  </select>
+  <p class="help">On-device ears download about 45 MB the first time you start a conversation. Headphones give the cleanest talk-over.</p>
+
   <label for="voice">Voice</label>
   <select id="voice"></select>
   <label for="model">Model build</label>
@@ -124,7 +137,7 @@ const KEY = 'chotu-talk.v1';
 const cfg = Object.assign({brain:'graydient', persona:'', relay:'', token:'', hint:true,
   oaiUrl:'', oaiKey:'', oaiModel:'',
   system:'You are a friendly voice companion. Reply in one to three short spoken sentences. Plain words only: no emoji, no markdown.',
-  voice:'af_heart', model:'int8_all', ctx:true}, JSON.parse(localStorage.getItem(KEY) || '{}'));
+  voice:'af_heart', model:'int8_all', ctx:true, ears:'local', barge:'normal'}, JSON.parse(localStorage.getItem(KEY) || '{}'));
 // A relay link can carry its own config in the #hash (kept out of server logs); store it, then scrub the URL.
 {
   const h = new URLSearchParams(location.hash.slice(1));
@@ -135,7 +148,7 @@ const cfg = Object.assign({brain:'graydient', persona:'', relay:'', token:'', hi
 const save = () => localStorage.setItem(KEY, JSON.stringify(cfg));
 save();
 
-const fields = ['brain','persona','relay','token','oaiUrl','oaiKey','oaiModel','system','voice','model'];
+const fields = ['brain','persona','relay','token','oaiUrl','oaiKey','oaiModel','system','voice','model','ears','barge'];
 $('#voice').innerHTML = VOICES.map(v => `<option>${v}</option>`).join('');
 for (const f of fields) { const el = $('#' + f); el.value = cfg[f]; el.addEventListener('change', () => { cfg[f] = el.value.trim ? el.value.trim() : el.value; if (f === 'system') cfg[f] = el.value; save(); if (f === 'brain') showGroups(); if (f === 'model') loadTTS(); }); }
 for (const [id, k] of [['hint','hint'],['ctx','ctx']]) { $('#' + id).checked = cfg[k]; $('#' + id).addEventListener('change', e => { cfg[k] = e.target.checked; save(); }); }
@@ -150,7 +163,8 @@ function bubble(cls, text) { const d = document.createElement('div'); d.classNam
 function status(text, cls = '') { const s = $('#status'); s.textContent = text; s.className = 'chip ' + cls; }
 let state = 'idle';
 const LABEL = {idle:'Tap to talk', listening:'Listening… (tap to stop)', thinking:'Thinking… (tap to skip)', speaking:'Speaking… (tap to interrupt)'};
-function setState(s) { state = s; const t = $('#talk'); t.dataset.s = s; t.textContent = LABEL[s]; $('#end').style.display = convo ? 'block' : 'none'; if (s !== 'listening') $('#caption').textContent = ''; }
+const labelFor = s => (s === 'speaking' && cfg.ears === 'local' && cfg.barge !== 'off') ? 'Speaking… (just talk to interrupt)' : LABEL[s];
+function setState(s) { state = s; const t = $('#talk'); t.dataset.s = s; t.textContent = labelFor(s); if (typeof ears !== 'undefined') ears.botActive = (s === 'thinking' || s === 'speaking'); $('#end').style.display = convo ? 'block' : 'none'; if (s !== 'listening') $('#caption').textContent = ''; }
 const note = (t, err) => bubble('note' + (err ? ' err' : ''), t);
 
 // ---------- text → phoneme ids (eSpeak-NG → the model's misaki-style phoneme set) ----------
@@ -248,6 +262,102 @@ function loadTTS() {
     .catch(e => { console.error(e); status('voice failed: ' + e.message, 'err'); note('Could not start the voice: ' + e.message, true); });
   return loading;
 }
+
+// ---------- on-device ears: mic → 16 kHz → Silero VAD → Moonshine ----------
+const VAD_URL = 'https://huggingface.co/onnx-community/silero-vad/resolve/main/onnx/model.onnx';
+const FRAME = 512, PRE = 10, END_SIL = 20, MIN_SPEECH = 8, MAX_SEG = 25 * 16000 / FRAME;
+class Ears {
+  constructor() { this.loaded = false; this.running = false; this.botActive = false; this.onBarge = () => {}; this.onUtterance = () => {}; this.asrQ = Promise.resolve(); }
+  async load(progress) {
+    if (this.loaded) return;
+    progress('loading ears: voice detector…');
+    const buf = await fetch(VAD_URL).then(r => { if (!r.ok) throw new Error('voice detector download ' + r.status); return r.arrayBuffer(); });
+    this.vad = await ort.InferenceSession.create(new Uint8Array(buf), {executionProviders: ['wasm']});
+    this.sr = new ort.Tensor('int64', BigInt64Array.from([16000n]), []);
+    progress('loading ears: speech recognizer (~45 MB)…');
+    const tf = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2');
+    this.asr = await tf.pipeline('automatic-speech-recognition', 'onnx-community/moonshine-tiny-ONNX', {dtype: 'q8', device: 'wasm'});
+    this.loaded = true;
+  }
+  resetVad() { this.vstate = new ort.Tensor('float32', new Float32Array(256), [2, 1, 128]); this.vctx = new Float32Array(64); }
+  async prob(frame) {
+    const inp = new Float32Array(576); inp.set(this.vctx); inp.set(frame, 64); this.vctx = frame.slice(448);
+    const out = await this.vad.run({input: new ort.Tensor('float32', inp, [1, 576]), state: this.vstate, sr: this.sr});
+    this.vstate = out.stateN; return out.output.data[0];
+  }
+  // Must be called synchronously inside the tap: iOS only lets an AudioContext resume during a user gesture.
+  prepare(streamOverride) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    this.ctx = new AC(); const resumed = this.ctx.resume();
+    this.ownStream = !streamOverride;
+    this.ready = (async () => {
+      this.stream = streamOverride || await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1}});
+      await resumed;
+    })();
+    this.ready.catch(() => {});
+    return this.ready;
+  }
+  async start() {
+    await this.ready;
+    const code = "class P extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice());return true}}registerProcessor('chotu-cap',P)";
+    const url = URL.createObjectURL(new Blob([code], {type: 'text/javascript'}));
+    await this.ctx.audioWorklet.addModule(url); URL.revokeObjectURL(url);
+    this.src = this.ctx.createMediaStreamSource(this.stream);
+    this.node = new AudioWorkletNode(this.ctx, 'chotu-cap');
+    this.mute = this.ctx.createGain(); this.mute.gain.value = 0;
+    this.src.connect(this.node); this.node.connect(this.mute); this.mute.connect(this.ctx.destination);
+    this.ratio = this.ctx.sampleRate / 16000; this.inBuf = new Float32Array(0); this.pos = 0; this.frameBuf = [];
+    this.resetVad(); this.ring = []; this.seg = null; this.run = 0; this.sil = 0; this.speechFrames = 0; this.chain = Promise.resolve();
+    this.running = true;
+    this.node.port.onmessage = e => { if (this.running) this.feedAudio(e.data); };
+  }
+  stop() {
+    this.running = false;
+    try { this.node?.disconnect(); this.src?.disconnect(); this.mute?.disconnect(); } catch {}
+    if (this.ownStream) this.stream?.getTracks().forEach(t => t.stop());
+    try { this.ctx?.close(); } catch {}
+    this.seg = null; this.ring = [];
+  }
+  feedAudio(block) {                                   // linear resample to 16 kHz, cut into 512-sample frames
+    const merged = new Float32Array(this.inBuf.length + block.length); merged.set(this.inBuf); merged.set(block, this.inBuf.length); this.inBuf = merged;
+    while (this.pos + 1 < this.inBuf.length) {
+      const i = Math.floor(this.pos), f = this.pos - i;
+      this.frameBuf.push(this.inBuf[i] * (1 - f) + this.inBuf[i + 1] * f); this.pos += this.ratio;
+      if (this.frameBuf.length === FRAME) { const fr = Float32Array.from(this.frameBuf); this.frameBuf = []; this.chain = this.chain.then(() => this.frame(fr)).catch(e => console.error(e)); }
+    }
+    const drop = Math.floor(this.pos); if (drop > 0) { this.inBuf = this.inBuf.subarray(drop); this.pos -= drop; }
+  }
+  async frame(fr) {
+    if (!this.running) return;
+    const p = await this.prob(fr);
+    const bot = this.botActive, off = bot && cfg.barge === 'off';
+    const th = bot ? 0.6 : 0.5, need = bot ? (cfg.barge === 'strict' ? 16 : 10) : 3;
+    this.ring.push(fr); if (this.ring.length > PRE + 20) this.ring.shift();
+    if (p >= th && !off) this.run++; else if (p < 0.35 || off) this.run = 0;
+    if (!this.seg) {
+      if (this.run >= need) {
+        this.seg = this.ring.slice(-(this.run + PRE)); this.sil = 0; this.speechFrames = this.run;
+        if (bot) this.onBarge();
+      }
+      return;
+    }
+    this.seg.push(fr);
+    if (p >= 0.5) { this.sil = 0; this.speechFrames++; } else if (p < 0.35) this.sil++;     // 0.35–0.5 is a quiet word ending: neither speech nor silence
+    if (this.sil >= END_SIL || this.seg.length >= MAX_SEG) {
+      const frames = this.seg, speech = this.speechFrames; this.seg = null; this.run = 0; this.resetVad();
+      if (speech < MIN_SPEECH) return;                      // a click or cough, not an utterance
+      const keep = frames.slice(0, Math.max(PRE, frames.length - Math.max(0, this.sil - 12)));   // keep ~0.4 s of tail so soft word endings survive
+      const out = new Float32Array(keep.length * FRAME); keep.forEach((f, i) => out.set(f, i * FRAME));
+      this.onUtterance(out);
+    }
+  }
+  transcribe(audio) {
+    const job = this.asrQ.then(async () => ((await this.asr(audio)).text || '').trim());
+    this.asrQ = job.catch(() => {}); return job;
+  }
+}
+const ears = new Ears();
+const isJunk = t => !t || t.length < 2 || /^[\[(].*[\])]$/.test(t) || /^[.\s…-]+$/.test(t);
 
 // ---------- gapless playback ----------
 const player = {
@@ -381,7 +491,7 @@ async function handleUser(text) {
   }
   if (speaker !== sp) return;           // interrupted: the tap handler already moved on
   speaker = null;
-  if (convo) listen(); else setState('idle');
+  if (convo) resumeListening(); else setState('idle');
 }
 
 function listen() {
@@ -402,15 +512,39 @@ function listen() {
   try { r.start(); } catch (e) { note('Could not start listening: ' + e.message, true); endConvo(); }
 }
 
-async function startConvo() {
+let epoch = 0;
+function interrupt() { epoch++; const sp = speaker; speaker = null; abort?.abort(); sp?.cancel(); player.stop(); }
+function resumeListening() { if (cfg.ears === 'local') setState('listening'); else listen(); }
+ears.onBarge = () => { if (!convo) return; interrupt(); setState('listening'); $('#caption').textContent = '…'; };
+ears.onUtterance = async audio => {
+  if (!convo) return;
+  const mine = ++epoch; setState('thinking'); $('#caption').textContent = '';
+  let text = '';
+  try { text = await ears.transcribe(audio); } catch (e) { console.error(e); note('Could not transcribe that: ' + e.message, true); }
+  if (mine !== epoch || !convo) return;                  // the user spoke again, or ended the call
+  if (isJunk(text)) { setState('listening'); return; }
+  handleUser(text);
+};
+async function startConvo(streamOverride) {
   player.init(); convo = true;
+  const mic = cfg.ears === 'local' ? ears.prepare(streamOverride) : null;   // inside the tap, before any await
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
   await loading;
   if (!tts.ready) { convo = false; return; }
-  listen();
+  if (cfg.ears === 'local') {
+    try {
+      setState('thinking'); await ears.load(t => status(t)); status(`ready · ${tts.mb} MB`, 'ok');
+      await mic; await ears.start();
+    } catch (e) {
+      console.error(e); status(`ready · ${tts.mb} MB`, 'ok');
+      note((e.name === 'NotAllowedError' ? 'Microphone permission was refused. ' : 'Could not start the on-device ears: ' + e.message + ' ') + 'You can switch to browser recognition in Settings.', true);
+      endConvo(); return;
+    }
+    setState('listening');
+  } else listen();
 }
 function endConvo() {
-  convo = false; try { rec?.abort(); } catch {} rec = null;
+  convo = false; ears.stop(); epoch++; try { rec?.abort(); } catch {} rec = null;
   speaker?.cancel(); speaker = null; abort?.abort(); player.stop();
   try { wakeLock?.release(); } catch {} wakeLock = null;
   setState('idle');
@@ -420,8 +554,7 @@ $('#talk').onclick = () => {
   if (!convo) return startConvo();
   if (state === 'listening') return endConvo();
   // thinking or speaking → barge in
-  const sp = speaker; speaker = null; abort?.abort(); sp?.cancel(); player.stop();
-  listen();
+  interrupt(); resumeListening();
 };
 $('#end').onclick = endConvo;
 document.addEventListener('visibilitychange', async () => { if (!document.hidden && convo && !wakeLock) { try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {} } });
@@ -430,7 +563,7 @@ document.addEventListener('visibilitychange', async () => { if (!document.hidden
 async function typed() {
   const t = $('#typed').value.trim(); if (!t || !tts.ready) return;
   $('#typed').value = ''; player.init();
-  if (convo) { try { rec?.abort(); } catch {} rec = null; speaker?.cancel(); abort?.abort(); player.stop(); }
+  if (convo) { try { rec?.abort(); } catch {} rec = null; interrupt(); }
   handleUser(t);
 }
 $('#send').onclick = typed;
@@ -447,8 +580,8 @@ $('#test').onclick = async () => {
 $('#reset').onclick = () => { log.innerHTML = ''; turns.length = 0; $('#settings').classList.remove('open'); };
 
 bubble('note', 'Chotu only speaks — your browser listens, a brain you pick answers, and Chotu voices the reply, all streamed sentence by sentence.');
-if (!SRec) note('No speech recognition in this browser: typing works, tap-to-talk will not.', true);
-window.__chotu = {tts, player, Speaker, cfg};     // handy for poking from the console
+if (!SRec && cfg.ears === 'browser') note('No speech recognition in this browser: typing works, tap-to-talk will not. Try the on-device ears in Settings.', true);
+window.__chotu = {tts, player, Speaker, cfg, ears, startConvo, get state() { return state; }};     // handy for poking from the console
 loadTTS();
 </script>
 </body>

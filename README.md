@@ -6,15 +6,21 @@ A phone-friendly page for talking to an AI persona out loud, using [Chotu-TTS v0
 
 | Part | What does it | Where it runs |
 |---|---|---|
-| Ears | the browser's built-in speech recognition (`SpeechRecognition`) | Chrome on Android sends audio to Google; Safari on iPhone sends it to Apple |
+| Ears | **on-device (default):** Silero VAD + Moonshine-tiny, with the mic's echo cancellation on. Or the browser's built-in `SpeechRecognition` | on the device (about 45 MB, downloaded on first use). The browser option sends audio to Google (Chrome) or Apple (Safari) |
 | Brain | a Graydient persona (through the relay), any OpenAI-compatible endpoint, or "echo" | your choice |
 | Voice | Chotu-TTS v0.3, onnxruntime-web (WASM) + eSpeak-NG (WASM) | **on the device**, nothing sent anywhere |
 
-The brain's reply is voiced as it arrives. There is no barge-in by voice (the mic is off while it speaks, to avoid hearing itself); tap the big button to interrupt.
+The brain's reply is voiced as it arrives.
+
+## Barge-in (talking over it)
+
+With the on-device ears the mic stays open while Chotu speaks. If the voice detector hears about 0.3 s of speech (0.5 s on *Strict*), Chotu goes silent, any pending reply is cancelled (the LLM request is aborted), and what you said is transcribed and answered as the next turn. Tapping the big button still interrupts, and *Off* in settings turns talk-over off.
+
+Chotu's own voice coming back into the mic would trigger it, so the page asks the browser for echo cancellation and noise suppression and demands stronger, longer speech while the bot is talking. **That echo cancellation is the part I could not test**: it depends on the phone and on speaker versus headphones. Headphones are the safe setup; on a speaker, start with *Strict*.
 
 ## Use it
 
-**Just the voice (no setup):** open the hosted page, tap ⚙︎, choose *Echo*, then tap "Tap to talk" and speak. It repeats you in Chotu's voice. "▶ Test voice" in settings plays a sample. The first load downloads about 10 MB (the WASM runtime) plus the 1 MB model, then the browser caches it.
+**Just the voice (no setup):** open the hosted page, tap ⚙︎, choose *Echo*, then tap "Tap to talk" and speak. It repeats you in Chotu's voice. "▶ Test voice" in settings plays a sample. The first load downloads about 11 MB (the WASM runtime plus the 1 MB model), and the first conversation about 45 MB more for the ears; the browser caches both.
 
 **Graydient personas (needs your PC on):** Graydient's chat API sends no CORS headers, so a web page can't call it directly, and a page must never hold your API key. `relay.mjs` runs on your PC, keeps the key, and forwards each message.
 
@@ -37,6 +43,9 @@ To use the hosted page instead of the tunnel's own copy, open it with `#relay=<t
 - Text is cleaned before speaking (markdown, emoji and `*stage directions*` are dropped).
 - Phonemes come from eSpeak-NG mapped to the model's phoneme set with the same table the official demo uses. Output was checked by transcribing it with Whisper: clear and accurate on ordinary sentences. Rare names and words may be off.
 - Eight voices (US and UK). Voices are 224-float vectors and can be blended, which this page doesn't expose yet.
+- **Measured (desktop browser, single-threaded WASM, simulated mic):** the bot goes silent about 0.5 s after you start speaking (0.9 s from the start of a test clip that had 0.4 s of leading silence); Moonshine transcribes a 5 s utterance in about 0.65 s; a reply starts about 0.7 s after you stop talking (not counting the brain). A phone will be slower, and I have not timed one.
+- A pause longer than about 0.65 s ends your turn. Whisper-tiny was rejected for the ears because it pads every clip to 30 s (3.1 s for a 5 s clip, versus 0.65 s for Moonshine).
+- Speech recognition makes ordinary mistakes (in one run "I would like" came back as "It would like").
 - Newer builds (v0.5, v0.6) exist; the official demo lists v0.6 with voice cloning, which could give each persona its own voice. Not wired in here.
 
 ## Files
