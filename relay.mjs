@@ -21,6 +21,7 @@ const KEY = process.env.GRAYDIENT_API_KEY || fileCfg.apiKey || '';
 const BASE = (process.env.GRAYDIENT_API_URL || fileCfg.baseUrl || 'https://app.graydient.ai/api/v3/').replace(/\/?$/, '/');
 const TOKEN = process.env.RELAY_TOKEN || crypto.randomBytes(9).toString('hex');
 // Optional: RELAY_PERSONAS=bot-a,bot-b limits which personas this relay will call.
+const TTS_URL = (process.env.TTS_URL || 'http://127.0.0.1:8788').replace(/\/$/, '');   // tts_server.py (Kokoro), optional
 const ALLOWED = (process.env.RELAY_PERSONAS || '').split(',').map(s => s.trim()).filter(Boolean);
 
 if (!KEY) { console.error('No Graydient API key found (set GRAYDIENT_API_KEY or run the graydient CLI login).'); process.exit(1); }
@@ -30,6 +31,7 @@ const cors = {
   'access-control-allow-headers': 'content-type, x-token',
   'access-control-allow-methods': 'GET, POST, OPTIONS',
   'access-control-max-age': '86400',
+  'access-control-expose-headers': 'x-gen-ms, x-sample-rate',
 };
 const send = (res, code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type + '; charset=utf-8', 'cache-control': 'no-store', ...cors }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
 const okToken = t => { const a = Buffer.from(String(t || '')), b = Buffer.from(TOKEN); return a.length === b.length && crypto.timingSafeEqual(a, b); };
@@ -62,7 +64,21 @@ http.createServer(async (req, res) => {
     return send(res, 200, fs.readFileSync(path.join(here, 'index.html'), 'utf8'), 'text/html');
   if (req.method === 'GET' && url.pathname === '/capture-worklet.js')
     return send(res, 200, fs.readFileSync(path.join(here, 'capture-worklet.js'), 'utf8'), 'text/javascript');
-  if (url.pathname === '/api/ping') return okToken(req.headers['x-token']) ? send(res, 200, { ok: true }) : send(res, 401, { error: 'bad token' });
+  if (url.pathname === '/api/ping') {
+    if (!okToken(req.headers['x-token'])) return send(res, 401, { error: 'bad token' });
+    const tts = await fetch(TTS_URL + '/health', { signal: AbortSignal.timeout(1500) }).then(r => r.ok, () => false);
+    return send(res, 200, { ok: true, tts });
+  }
+  if (req.method === 'POST' && url.pathname === '/api/tts') {
+    if (!okToken(req.headers['x-token'])) return send(res, 401, { error: 'bad or missing relay token' });
+    let body = ''; for await (const c of req) { body += c; if (body.length > 5_000) return send(res, 413, { error: 'too big' }); }
+    try {
+      const up = await fetch(TTS_URL + '/tts', { method: 'POST', body, headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(60_000) });
+      const buf = Buffer.from(await up.arrayBuffer());
+      res.writeHead(up.status, { 'content-type': up.headers.get('content-type') || 'application/octet-stream', 'cache-control': 'no-store', 'x-gen-ms': up.headers.get('x-gen-ms') || '', 'x-sample-rate': up.headers.get('x-sample-rate') || '24000', ...cors });
+      return res.end(buf);
+    } catch (e) { return send(res, 502, { error: 'voice server not reachable: ' + e.message }); }
+  }
   if (req.method === 'POST' && url.pathname === '/api/chat') {
     if (!okToken(req.headers['x-token'])) return send(res, 401, { error: 'bad or missing relay token' });
     let body = ''; for await (const c of req) { body += c; if (body.length > 20_000) return send(res, 413, { error: 'too big' }); }

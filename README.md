@@ -39,6 +39,14 @@ To use the hosted page instead of the tunnel's own copy, open it with `#relay=<t
 
 **Any OpenAI-compatible endpoint (streams, voice starts before the reply ends):** in settings pick *OpenAI-compatible*, fill in base URL, key and model. The key is kept in this browser only. The endpoint must allow CORS.
 
+## A better voice: Kokoro on your PC
+
+Chotu is tiny and fast but sounds like a tiny model. *Voice engine → Kokoro* sends each sentence to [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) running on your PC through the relay, and plays the audio back. It is not on-device: it needs the relay, `tts_server.py` and the PC to be on, and it adds network time. If it can't be reached, that reply falls back to Chotu.
+
+Measured on a GTX 1660 Ti: 0.4 to 1.3 s per sentence on the server (5 to 20 % of real time), 0.9 s through a tunnel for a 3.6 s sentence, and Whisper transcribed the output word for word. In a browser, the same model ran 4 to 5 times *slower* than real time on a desktop CPU, which is why it isn't done on-device.
+
+Setup used here (Python 3.14, CUDA PyTorch already installed): `python -m venv --system-site-packages kokoro-venv`, then `pip install --no-deps --ignore-requires-python kokoro misaki` and `pip install loguru addict`. `tts_server.py` avoids `kokoro.KPipeline` because its English front end needs spaCy, which has no Python 3.14 wheel; it drives `KModel` and misaki's eSpeak phonemizer directly. Phonemes therefore come from eSpeak, not misaki's dictionary, so a few rare words may differ from the official Kokoro. `start-phone.ps1` starts the server automatically if `D:\chotu-kokoro-venv` exists (or `CHOTU_TTS_PY` points at a Python that has it) and adds `&engine=kokoro` to the link; `-NoKokoro` skips it.
+
 ## A ready-made fast persona
 
 `persona/chotu-voice/` holds the prompt files for a voice persona (named `chotu-voice` on the author's Graydient account; it is private, so create your own from these files). It answers in one to three short spoken sentences, understands the "conversation so far" format this page sends, tolerates speech-recognition slips, and runs on `google/gemini-3.1-flash-lite`. Measured: 1.5 to 2.4 s per reply from Graydient, about 3.5 to 4.5 s round trip through a tunnel. Create it with the `graydient archive bot` CLI (`new <name> --base Blank`, then `edit` with `--behavior-file`, `--command-text-file`, `--personality-file`, `--memory false --auto false --commands say --nsfw false`).
@@ -60,6 +68,7 @@ To use the hosted page instead of the tunnel's own copy, open it with `#relay=<t
 
 - `index.html` — the whole app (no build step).
 - `capture-worklet.js` — mic capture. If a browser refuses it, the page falls back to an in-memory copy, then to the older ScriptProcessor, which every Android Chrome supports (a phone hit exactly this failure).
+- `tts_server.py` — Kokoro voice server (optional, localhost only; the relay proxies `/api/tts` to it behind the same token).
 - `relay.mjs` — Node 18+, no dependencies. `RELAY_TOKEN`, `PORT`, `RELAY_PERSONAS=a,b` (allow-list) are optional env vars. Key comes from `GRAYDIENT_API_KEY` or `~/.graydient/config.json`.
 - `start-phone.ps1` — relay + tunnel + link, in one command.
 

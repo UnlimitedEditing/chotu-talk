@@ -119,6 +119,13 @@ button{font:inherit;cursor:pointer}
   <label><input type="checkbox" id="ptt" style="width:auto;margin-right:8px">Hold the button to talk (for noisy places; skips voice detection)</label>
   <p class="help">On-device ears download about 45 MB the first time you start a conversation. Headphones give the cleanest talk-over.</p>
 
+  <label for="engine">Voice engine</label>
+  <select id="engine">
+    <option value="chotu">Chotu: tiny, on this device, works offline</option>
+    <option value="kokoro">Kokoro: bigger, better voice, runs on your PC through the relay</option>
+  </select>
+  <p class="help">Kokoro needs the relay and tts_server.py running on your PC. If it can't be reached, a reply falls back to Chotu.</p>
+
   <label for="voice">Voice</label>
   <select id="voice"></select>
   <label for="model">Model build</label>
@@ -146,19 +153,19 @@ const KEY = 'chotu-talk.v1';
 const cfg = Object.assign({brain:'echo', persona:'', relay:'', token:'', hint:true,
   oaiUrl:'', oaiKey:'', oaiModel:'',
   system:'You are a friendly voice companion. Reply in one to three short spoken sentences. Plain words only: no emoji, no markdown.',
-  voice:'af_heart', model:'int8_all', ctx:true, ptt:false, ears:'local', barge:'normal', pause:'1.5'}, JSON.parse(localStorage.getItem(KEY) || '{}'));
+  voice:'af_heart', model:'int8_all', ctx:true, ptt:false, ears:'local', barge:'normal', pause:'1.5', engine:'chotu'}, JSON.parse(localStorage.getItem(KEY) || '{}'));
 if (cfg.brain === 'graydient' && !cfg.persona) cfg.brain = 'echo';   // older saved default that cannot work yet
 // A relay link can carry its own config in the #hash (kept out of server logs); store it, then scrub the URL.
 {
   const h = new URLSearchParams(location.hash.slice(1));
   let touched = false;
-  for (const k of ['relay','t','persona']) if (h.has(k)) { cfg[k === 't' ? 'token' : k] = h.get(k); touched = true; }
+  for (const k of ['relay','t','persona','engine']) if (h.has(k)) { cfg[k === 't' ? 'token' : k] = h.get(k); touched = true; }
   if (touched) { cfg.brain = 'graydient'; window.history.replaceState(null, '', location.pathname + location.search); }
 }
 const save = () => localStorage.setItem(KEY, JSON.stringify(cfg));
 save();
 
-const fields = ['brain','persona','relay','token','oaiUrl','oaiKey','oaiModel','system','voice','model','ears','barge','pause'];
+const fields = ['brain','persona','relay','token','oaiUrl','oaiKey','oaiModel','system','voice','model','ears','barge','pause','engine'];
 $('#voice').innerHTML = VOICES.map(v => `<option>${v}</option>`).join('');
 for (const f of fields) { const el = $('#' + f); el.value = cfg[f]; el.addEventListener('change', () => { cfg[f] = el.value.trim ? el.value.trim() : el.value; if (f === 'system') cfg[f] = el.value; save(); if (f === 'brain') showGroups(); if (f === 'model') loadTTS(); }); }
 for (const [id, k] of [['hint','hint'],['ctx','ctx'],['ptt','ptt']]) { $('#' + id).checked = cfg[k]; $('#' + id).addEventListener('change', e => { cfg[k] = e.target.checked; save(); }); }
@@ -405,17 +412,27 @@ const player = {
   idle() { return new Promise(r => { if (!this.active) r(); else this.onIdle = r; }); }
 };
 
+// ---------- Kokoro on the PC, through the relay ----------
+async function kokoroPcm(text, voice, signal) {
+  const base = (cfg.relay || '').replace(/\/+$/, '');
+  const r = await fetch(base + '/api/tts', {method: 'POST', signal, headers: {'content-type': 'application/json', 'x-token': cfg.token}, body: JSON.stringify({text, voice})});
+  if (!r.ok) throw new Error('voice server answered ' + r.status);
+  const i16 = new Int16Array(await r.arrayBuffer()), f = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f[i] = i16[i] / 32768;
+  return f;
+}
+
 // ---------- streaming speaker: text in → audio out, with no sentence-buffering dead air ----------
 class Speaker {
   constructor(voiceName) {
     this.voiceName = voiceName; this.british = voiceName.startsWith('b');
     this.text = ''; this.q = []; this.idBuf = [0]; this.ended = false; this.cancelled = false; this.wake = null;
-    this.t0 = performance.now(); this.ttfa = null; this.genMs = 0; this.audioSec = 0; this.started = false;
+    this.t0 = performance.now(); this.ttfa = null; this.genMs = 0; this.audioSec = 0; this.started = false; this.ctl = new AbortController(); this.kFailed = false;
     this.done = this.run();
   }
   feed(t) { this.text += t; this.takeSentences(false); this.poke(); }
   finish() { this.takeSentences(true); this.ended = true; this.poke(); }
-  cancel() { this.cancelled = true; player.stop(); this.poke(); }
+  cancel() { this.cancelled = true; this.ctl.abort(); player.stop(); this.poke(); }
   poke() { if (this.wake) { const w = this.wake; this.wake = null; w(); } }
   takeSentences(final) {
     // sentence ends, or a clause end once 40+ chars are waiting (so speech can begin sooner)
@@ -443,11 +460,26 @@ class Speaker {
   }
   async run() {
     try {
-      const voice = await tts.voice(this.voiceName);
-      this.states = tts.newStates();
+      let voice = null;
       while (!this.cancelled) {
-        if (this.q.length) { const ids = await tts.ids(this.q.shift(), this.british); this.idBuf.push(...ids); await this.flush(voice, false); }
-        else if (this.ended) { this.idBuf.push(0); await this.flush(voice, true); break; }
+        if (this.q.length) {
+          const sentence = this.q.shift();
+          if (cfg.engine === 'kokoro' && !this.kFailed) {
+            try {
+              const t = performance.now();
+              const f = await kokoroPcm(cleanForSpeech(sentence), this.voiceName, this.ctl.signal);
+              this.genMs += performance.now() - t;
+              if (this.cancelled) break;
+              if (f.length) { player.play(f); this.audioSec += f.length / SR; if (this.ttfa == null) { this.ttfa = performance.now() - this.t0; onFirstAudio(); } }
+              continue;
+            } catch (e) {
+              if (this.cancelled) break;
+              this.kFailed = true; console.warn(e); note('Kokoro unavailable (' + e.message + '). Using the on-device voice for this reply.', true);
+            }
+          }
+          if (!voice) { voice = await tts.voice(this.voiceName); this.states = tts.newStates(); }
+          const ids = await tts.ids(sentence, this.british); this.idBuf.push(...ids); await this.flush(voice, false);
+        } else if (this.ended) { if (voice) { this.idBuf.push(0); await this.flush(voice, true); } break; }
         else await new Promise(r => { this.wake = r; });
       }
       if (!this.cancelled) await player.idle();
@@ -516,7 +548,7 @@ async function handleUser(text) {
     sp.finish();
     await sp.done;
     if (sp.error) throw sp.error;
-    if (sp.ttfa != null && sp.audioSec > 0) $('#metrics').textContent = `first audio ${Math.round(sp.ttfa)} ms · ${(sp.audioSec / (sp.genMs / 1000)).toFixed(0)}× real-time on this device`;
+    if (sp.ttfa != null && sp.audioSec > 0) $('#metrics').textContent = `first audio ${Math.round(sp.ttfa)} ms` + (sp.genMs > 0 ? ` · ${(sp.audioSec / (sp.genMs / 1000)).toFixed(0)}× real-time${cfg.engine === 'kokoro' ? ' (incl. network)' : ' on this device'}` : '');
   } catch (e) {
     if (e.name !== 'AbortError') { b.textContent = e.message; b.classList.add('err'); }
     sp.cancel();
@@ -625,7 +657,7 @@ $('#test').onclick = async () => {
   const sp = new Speaker(cfg.voice); speaker = sp;
   sp.feed('Hello! This is Chotu, a tiny voice running entirely on your device. '); sp.feed('Tell me something interesting.'); sp.finish();
   await sp.done; if (speaker === sp) speaker = null;
-  if (sp.ttfa != null) $('#metrics').textContent = `first audio ${Math.round(sp.ttfa)} ms · ${(sp.audioSec / (sp.genMs / 1000)).toFixed(0)}× real-time on this device`;
+  if (sp.ttfa != null) $('#metrics').textContent = `first audio ${Math.round(sp.ttfa)} ms` + (sp.genMs > 0 ? ` · ${(sp.audioSec / (sp.genMs / 1000)).toFixed(0)}× real-time` : '');
 };
 $('#reset').onclick = () => { log.innerHTML = ''; turns.length = 0; $('#settings').classList.remove('open'); };
 
