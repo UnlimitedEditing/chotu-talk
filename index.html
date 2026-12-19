@@ -305,13 +305,16 @@ class Ears {
     const code = "class P extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice());return true}}registerProcessor('chotu-cap',P)";
     let worklet = false;
     // Some Android browsers refuse blob: worklets, so try a real same-origin file first, then the blob.
+    // Loading can succeed and building the node still fail ("No execution context available" on some Android in-app browsers), so both steps sit inside the try.
     for (const make of [() => new URL('capture-worklet.js', location.href).href, () => URL.createObjectURL(new Blob([code], {type: 'text/javascript'}))]) {
-      try { await this.ctx.audioWorklet.addModule(make()); worklet = true; break; } catch (e) { console.warn('audio worklet load failed:', e.message); }
+      try {
+        await this.ctx.audioWorklet.addModule(make());
+        this.node = new AudioWorkletNode(this.ctx, 'chotu-cap');
+        this.node.port.onmessage = e => { if (this.running) this.feedAudio(e.data); };
+        worklet = true; break;
+      } catch (e) { console.warn('audio worklet failed:', e.message); }
     }
-    if (worklet) {
-      this.node = new AudioWorkletNode(this.ctx, 'chotu-cap');
-      this.node.port.onmessage = e => { if (this.running) this.feedAudio(e.data); };
-    } else {                                           // last resort: the old main-thread node, supported everywhere
+    if (!worklet) {                                           // last resort: the old main-thread node, supported everywhere
       this.node = this.ctx.createScriptProcessor(2048, 1, 1);
       this.node.onaudioprocess = e => { if (this.running) this.feedAudio(new Float32Array(e.inputBuffer.getChannelData(0))); };
     }
